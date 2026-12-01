@@ -1,0 +1,52 @@
+services:
+  docker-api:
+    image: tecnativa/docker-socket-proxy:latest
+    mem_limit: 64m
+    cpus: "0.25"
+    environment:
+      CONTAINERS: "1"
+      INFO: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - monitor-internal
+    restart: unless-stopped
+
+  frontend:
+    mem_limit: 256m
+    cpus: "0.50"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        REACT_APP_BACKEND_URL: ""
+    environment:
+      DOCKER_API_URL: http://docker-api:2375
+      HOST_PROC_ROOT: /host/proc
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+      - /proc:/host/proc:ro
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - docker-api
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1/api/health', timeout=3).read()"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - default
+      - monitor-internal
+
+networks:
+  monitor-internal:
+    internal: true

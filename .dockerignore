@@ -1,0 +1,9 @@
+.git
+data
+**/node_modules
+**/build
+**/.env
+**/.env.*
+**/npm-debug.log*
+**/yarn-debug.log*
+**/yarn-error.log*

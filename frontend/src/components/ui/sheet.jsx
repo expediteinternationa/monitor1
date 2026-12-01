@@ -1,0 +1,1 @@
+export { Dialog as Sheet, DialogTrigger as SheetTrigger, DialogPortal as SheetPortal, DialogOverlay as SheetOverlay, DialogContent as SheetContent, DialogHeader as SheetHeader, DialogFooter as SheetFooter, DialogTitle as SheetTitle, DialogDescription as SheetDescription, DialogClose as SheetClose } from "./dialog";

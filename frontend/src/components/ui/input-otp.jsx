@@ -1,0 +1,4 @@
+export function InputOTP({ maxLength = 6, value = "", onChange, className = "", ...props }) { return <input inputMode="numeric" autoComplete="one-time-code" maxLength={maxLength} value={value} onChange={(event) => onChange?.(event.target.value.replace(/\D/g, ""))} className={`h-10 w-48 rounded-md border border-input bg-background px-3 text-center font-mono tracking-[0.5em] text-foreground ${className}`} {...props} />; }
+export const InputOTPGroup = ({ children, ...props }) => <div className="flex items-center" {...props}>{children}</div>;
+export const InputOTPSlot = ({ char, className = "", ...props }) => <span className={`flex h-10 w-10 items-center justify-center border border-input font-mono ${className}`} {...props}>{char}</span>;
+export const InputOTPSeparator = () => <span className="px-2 text-muted-foreground">-</span>;

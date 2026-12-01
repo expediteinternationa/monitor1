@@ -1,0 +1,10 @@
+export const Select = ({ value, defaultValue, onValueChange, children, ...props }) => <select value={value} defaultValue={defaultValue} onChange={(event) => onValueChange?.(event.target.value)} {...props}>{children}</select>;
+export const SelectGroup = ({ children, ...props }) => <optgroup {...props}>{children}</optgroup>;
+export const SelectValue = ({ placeholder, children }) => children || placeholder;
+export const SelectTrigger = ({ className = "", children, ...props }) => <div className={`relative inline-flex ${className}`}><select className="min-w-32 rounded-md border border-input bg-background px-3 py-2 pr-7 text-sm text-foreground" {...props}>{children}</select></div>;
+export const SelectContent = ({ children, ...props }) => <>{children}</>;
+export const SelectLabel = ({ children, ...props }) => <option disabled {...props}>{children}</option>;
+export const SelectItem = ({ value, children, ...props }) => <option value={value} {...props}>{children}</option>;
+export const SelectSeparator = () => null;
+export const SelectScrollUpButton = () => null;
+export const SelectScrollDownButton = () => null;

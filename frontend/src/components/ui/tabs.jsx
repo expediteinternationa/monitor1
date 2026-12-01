@@ -1,0 +1,6 @@
+import { createContext, useContext } from "react";
+const TabsContext = createContext({});
+export function Tabs({ value, defaultValue, onValueChange, className = "", children, ...props }) { const current = value ?? defaultValue; return <TabsContext.Provider value={{ value: current, onValueChange }}><div className={className} {...props}>{children}</div></TabsContext.Provider>; }
+export function TabsList({ className = "", ...props }) { return <div role="tablist" className={`inline-flex h-10 items-center justify-center rounded-md bg-muted p-1 text-muted-foreground ${className}`} {...props} />; }
+export function TabsTrigger({ value, className = "", children, ...props }) { const tabs = useContext(TabsContext); const active = tabs.value === value; return <button type="button" role="tab" aria-selected={active} onClick={() => tabs.onValueChange?.(value)} className={`inline-flex items-center justify-center rounded-sm px-3 py-1.5 text-sm font-medium transition-all ${active ? "bg-background text-foreground shadow-sm" : "hover:text-foreground"} ${className}`} {...props}>{children}</button>; }
+export function TabsContent({ value, className = "", ...props }) { const tabs = useContext(TabsContext); return tabs.value === value ? <div role="tabpanel" className={`mt-2 ${className}`} {...props} /> : null; }

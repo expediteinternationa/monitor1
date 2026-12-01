@@ -1,0 +1,16 @@
+export const Menubar = ({ className = "", ...props }) => <div role="menubar" className={`flex h-10 items-center space-x-1 rounded-md border bg-background p-1 ${className}`} {...props} />;
+export const MenubarMenu = ({ children }) => <details className="group relative">{children}</details>;
+export const MenubarTrigger = ({ className = "", ...props }) => <summary role="menuitem" className={`list-none rounded-sm px-3 py-1.5 text-sm font-medium hover:bg-accent ${className}`} {...props} />;
+export const MenubarContent = ({ className = "", ...props }) => <div role="menu" className={`absolute left-0 top-full z-50 hidden min-w-32 rounded-md border bg-popover p-1 text-popover-foreground shadow-md group-open:block ${className}`} {...props} />;
+export const MenubarItem = ({ className = "", ...props }) => <button role="menuitem" className={`flex w-full items-center rounded-sm px-2 py-1.5 text-sm hover:bg-accent ${className}`} {...props} />;
+export const MenubarCheckboxItem = ({ checked, children, ...props }) => <label className="flex items-center gap-2 px-2 py-1.5 text-sm"><input type="checkbox" checked={Boolean(checked)} readOnly />{children}</label>;
+export const MenubarRadioGroup = ({ children, ...props }) => <div role="group" {...props}>{children}</div>;
+export const MenubarRadioItem = ({ children, ...props }) => <label className="flex items-center gap-2 px-2 py-1.5 text-sm"><input type="radio" {...props} />{children}</label>;
+export const MenubarLabel = ({ className = "", ...props }) => <div className={`px-2 py-1.5 text-sm font-semibold ${className}`} {...props} />;
+export const MenubarSeparator = (props) => <div role="separator" className="-mx-1 my-1 h-px bg-border" {...props} />;
+export const MenubarShortcut = ({ className = "", ...props }) => <span className={`ml-auto text-xs tracking-widest opacity-60 ${className}`} {...props} />;
+export const MenubarSub = ({ children }) => children;
+export const MenubarSubTrigger = ({ children, ...props }) => <button className="flex w-full items-center px-2 py-1.5 text-sm" {...props}>{children}</button>;
+export const MenubarSubContent = MenubarContent;
+export const MenubarPortal = ({ children }) => children;
+export const MenubarGroup = ({ children, ...props }) => <div role="group" {...props}>{children}</div>;

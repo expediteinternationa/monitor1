@@ -1,0 +1,1 @@
+export function Slider({ value, defaultValue, min = 0, max = 100, onValueChange, className = "", ...props }) { const current = value ?? defaultValue ?? [min]; return <input type="range" min={min} max={max} value={current[0]} onChange={(event) => onValueChange?.([Number(event.target.value)])} className={`w-full accent-primary ${className}`} {...props} />; }

@@ -1,0 +1,166 @@
+{
+  "theme": {
+    "mode": "light",
+    "rationale": "A bright, low-glare DevOps command center with a warm ivory canvas, cream-white surfaces, soft sand borders, and clear telemetry contrast for long monitoring sessions.",
+    "background": "#FAF7F2",
+    "surface": "#FFFDFA",
+    "surface_secondary": "#F8F3EB",
+    "surface_hover": "#F3EADC",
+    "border": "#EADFCF",
+    "border_subtle": "#F3EADC"
+  },
+  "typography": {
+    "font_strategy": "The Old Money Tech / Precision Engineering Archetype (Barlow Condensed / JetBrains Mono / IBM Plex Sans)",
+    "heading_font": "'Barlow Condensed', 'Chivo', system-ui, sans-serif",
+    "body_font": "'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    "data_font": "'JetBrains Mono', 'Source Code Pro', Menlo, monospace",
+    "hierarchy": {
+      "h1": "text-3xl sm:text-4xl font-bold tracking-tight text-stone-900",
+      "h2": "text-xl sm:text-2xl font-semibold tracking-tight text-stone-900",
+      "h3": "text-lg font-medium text-stone-800",
+      "h4": "text-base font-medium text-stone-700",
+      "kpi_value": "text-2xl sm:text-3xl font-mono font-bold tracking-tight text-stone-950",
+      "kpi_label": "text-xs font-mono uppercase tracking-[0.18em] text-stone-500",
+      "body": "text-sm text-stone-700 leading-relaxed",
+      "code_mono": "font-mono text-xs text-amber-800 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-200"
+    }
+  },
+  "colors": {
+    "primary_accent": "#D97706",
+    "primary_accent_hover": "#B45309",
+    "primary_accent_glow": "rgba(217, 119, 6, 0.16)",
+    "status_running": "#059669",
+    "status_running_bg": "rgba(5, 150, 105, 0.10)",
+    "status_running_border": "rgba(5, 150, 105, 0.25)",
+    "status_stopped": "#EF4444",
+    "status_stopped_bg": "rgba(239, 68, 68, 0.08)",
+    "status_stopped_border": "rgba(239, 68, 68, 0.22)",
+    "status_warning": "#F59E0B",
+    "status_warning_bg": "rgba(245, 158, 11, 0.12)",
+    "status_restarting": "#8B5CF6",
+    "metric_cpu": "#C2410C",
+    "metric_mem": "#8B6F5C",
+    "metric_visitors": "#059669",
+    "metric_load": "#F59E0B",
+    "forbidden_colors": ["#1B93A4", "#7351B7"]
+  },
+  "layout_and_grids": {
+    "type": "Mode B: High Density Ops Command Grid with Tabbed Views",
+    "container": "max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6",
+    "kpi_grid": "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4",
+    "charts_split_grid": "grid grid-cols-1 lg:grid-cols-12 gap-6",
+    "chart_main_span": "lg:col-span-8",
+    "chart_side_span": "lg:col-span-4",
+    "containers_grid": "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"
+  },
+  "visual_enhancers": {
+    "grid_borders": "1px solid #EADFCF with subtle technical grid joints and hover highlights",
+    "telemetry_pulses": "Live green/cyan radar ping on active connected host and live visitor streams",
+    "code_terminals": "Soft slate code panels for bash agent installer, docker run command, and js tracking tag with 1-click copy & verified check icon",
+    "dense_metrics": "Micro sparklines and progress bars for CPU and memory usage with warn thresholds (>80%)",
+    "data_density": "High scanability, strict tabular alignment, monospace badges for ports, IP, and container hashes"
+  },
+  "navigation_and_tabs": {
+    "header": "Fixed top bar with warm ivory glass blur, live pulse status, host switcher / agent sync badge, manual refresh button, simulated load toggle, and tabs",
+    "tabs": [
+      { "id": "overview", "label": "Fleet Overview", "icon": "LayoutDashboard" },
+      { "id": "containers", "label": "Docker Containers", "icon": "Boxes", "badge": "running_count" },
+      { "id": "traffic", "label": "Live Webpages & Users", "icon": "Users", "badge": "live_users_count" },
+      { "id": "setup", "label": "Agent & Tracking Setup", "icon": "Terminal" }
+    ]
+  },
+  "key_components": [
+    {
+      "name": "FleetHeader",
+      "path": "src/components/FleetHeader.js",
+      "description": "Sticky top bar showing system health badge, last poll timestamp, direct Docker connection status, simulated stream control, and main tab navigation."
+    },
+    {
+      "name": "OverviewKpiStrip",
+      "path": "src/components/OverviewKpiStrip.js",
+      "description": "6 concise metric tiles: Total Containers (running/stopped), Live Page Visitors, Logged-In Users, Host CPU Load, Memory Allocation, and Active Monitored Webpages."
+    },
+    {
+      "name": "ServerLoadTelemetry",
+      "path": "src/components/ServerLoadTelemetry.js",
+      "description": "Recharts interactive line/area chart showing CPU utilization %, RAM usage %, and 1m/5m/15m system load averages over the selected time window (15m, 1h, 6h, 24h)."
+    },
+    {
+      "name": "ContainersTable",
+      "path": "src/components/ContainersTable.js",
+      "description": "Searchable, filterable Docker container inventory. Displays container name, status pill (running/stopped/unhealthy), CPU%, Mem usage (e.g., 342MB / 2.0GB), Network I/O (rx/tx), image tag, mapped ports, source host, and click-to-view drawer."
+    },
+    {
+      "name": "ContainerDetailModal",
+      "path": "src/components/ContainerDetailModal.js",
+      "description": "Drill-down dialog showing container inspection: live logs simulator, linked web page route, CPU/Memory historical curve, restart/stop action hooks, and environment/port mappings."
+    },
+    {
+      "name": "LiveVisitorsSection",
+      "path": "src/components/LiveVisitorsSection.js",
+      "description": "Real-time web traffic monitor. Two-part layout: (1) Active webpage breakdown table with URL, linked container, live visitors, logged-in user count, and 24h pageviews; (2) Live incoming visitor stream table (page URL, user ID/status, browser, OS, device, referrer, IP, active duration on page)."
+    },
+    {
+      "name": "VisitorHistoryChart",
+      "path": "src/components/VisitorHistoryChart.js",
+      "description": "24-hour composite timeline graph with dual axes or stacked bars: total page hits vs distinct logged-in users per hour, with container correlation tags."
+    },
+    {
+      "name": "SetupGuidePanel",
+      "path": "src/components/SetupGuidePanel.js",
+      "description": "Dual integration methods: Tab 1 - Server Agent Script (lightweight Python/curl cron script to send Docker stats to API); Tab 2 - Webpage Tracking Snippet (1-line script tag with page title & auth user id tracking); Tab 3 - Direct Docker Socket/TCP daemon API configuration form; Tab 4 - Monitored Sites inventory."
+    }
+  ],
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "Keep the command center bright and precise: use a warm ivory canvas, cream-white surfaces, clear typography, and crisp monospace telemetry labels.",
+    "Use an ivory background (#FAF7F2), soft sand borders (#EADFCF), and accessible contrast for all status colors.",
+    "Header must have a solid warm-white or lightly translucent backdrop (bg-[#FFFDFA]/95 backdrop-blur-md) with a fine sand border. Never leave it transparent.",
+    "All interactive elements and metrics MUST have specific data-testid attributes (e.g. data-testid='tab-overview', data-testid='kpi-live-visitors', data-testid='container-row-nginx-proxy', data-testid='btn-copy-agent-script').",
+    "Self-monitoring requirement: The dashboard must explicitly show its own container (e.g., 'docker-fleet-dashboard' / image 'ops/web-monitor:latest') among the active running containers with its CPU/memory and traffic metrics.",
+    "Provide rich realistic mock datasets with periodic heartbeat updates (simulating live Docker socket polling and incoming telemetry events every 3-5s).",
+    "Include quick filter toggles: 'All Containers', 'Webpage Hosts Only', 'Running Only', 'Degraded'.",
+    "Ensure buttons use tactile hover states with explicit text colors (e.g. bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30)."
+  ],
+  "data_testid_manifest": {
+    "navigation": [
+      "nav-header",
+      "tab-overview",
+      "tab-containers",
+      "tab-traffic",
+      "tab-setup",
+      "btn-refresh-data",
+      "btn-simulate-traffic"
+    ],
+    "kpis": [
+      "kpi-total-containers",
+      "kpi-running-containers",
+      "kpi-stopped-containers",
+      "kpi-live-visitors",
+      "kpi-logged-in-users",
+      "kpi-host-cpu-load"
+    ],
+    "containers": [
+      "containers-search-input",
+      "containers-status-filter",
+      "containers-table",
+      "container-item-row",
+      "btn-view-container-details",
+      "container-detail-modal"
+    ],
+    "traffic": [
+      "webpages-table",
+      "live-visitors-feed-table",
+      "visitor-history-chart",
+      "page-visitor-count-badge"
+    ],
+    "setup": [
+      "agent-script-code-block",
+      "btn-copy-agent-script",
+      "tracking-snippet-code-block",
+      "btn-copy-tracking-snippet",
+      "docker-direct-api-form",
+      "input-docker-host-url",
+      "btn-test-docker-connection"
+    ]
+  }
+}

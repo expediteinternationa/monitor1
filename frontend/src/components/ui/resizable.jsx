@@ -1,0 +1,3 @@
+export const ResizablePanelGroup = ({ direction = "horizontal", className = "", ...props }) => <div className={`flex ${direction === "vertical" ? "flex-col" : "flex-row"} ${className}`} {...props} />;
+export const ResizablePanel = ({ defaultSize, className = "", ...props }) => <div style={defaultSize ? { flexBasis: `${defaultSize}%` } : undefined} className={`min-w-0 flex-1 ${className}`} {...props} />;
+export const ResizableHandle = ({ withHandle = false, className = "", ...props }) => <div role="separator" aria-orientation="vertical" className={`w-1 shrink-0 cursor-col-resize bg-border ${withHandle ? "after:mx-auto after:block after:h-8 after:w-1 after:rounded after:bg-muted-foreground/30" : ""} ${className}`} {...props} />;

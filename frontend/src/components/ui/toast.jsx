@@ -1,0 +1,7 @@
+export const ToastProvider = ({ children }) => children;
+export const ToastViewport = ({ className = "", ...props }) => <ol aria-label="Notifications" className={`fixed bottom-0 right-0 z-[100] flex max-h-screen w-full flex-col gap-2 p-4 sm:max-w-sm ${className}`} {...props} />;
+export const Toast = ({ className = "", variant = "default", ...props }) => <li role="status" className={`pointer-events-auto relative flex w-full items-center justify-between space-x-4 overflow-hidden rounded-md border p-4 shadow-lg ${variant === "destructive" ? "border-destructive bg-destructive text-destructive-foreground" : "border bg-background text-foreground"} ${className}`} {...props} />;
+export const ToastAction = ({ className = "", ...props }) => <button className={`inline-flex h-8 shrink-0 items-center justify-center rounded-md border bg-transparent px-3 text-sm font-medium hover:bg-secondary ${className}`} {...props} />;
+export const ToastClose = ({ className = "", ...props }) => <button type="button" aria-label="Close notification" className={`rounded-md p-1 text-foreground/50 hover:text-foreground ${className}`} {...props}>×</button>;
+export const ToastTitle = ({ className = "", ...props }) => <div className={`text-sm font-semibold ${className}`} {...props} />;
+export const ToastDescription = ({ className = "", ...props }) => <div className={`text-sm opacity-90 ${className}`} {...props} />;

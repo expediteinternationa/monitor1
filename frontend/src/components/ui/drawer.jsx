@@ -1,0 +1,1 @@
+export { Dialog as Drawer, DialogTrigger as DrawerTrigger, DialogPortal as DrawerPortal, DialogOverlay as DrawerOverlay, DialogContent as DrawerContent, DialogHeader as DrawerHeader, DialogFooter as DrawerFooter, DialogTitle as DrawerTitle, DialogDescription as DrawerDescription, DialogClose as DrawerClose } from "./dialog";
