@@ -5,13 +5,14 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from docker_utils import docker_logs, is_monitor_container, poll_docker
+from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
 from file_store import file_store, parse_time
 
 logging.basicConfig(level=logging.INFO)
@@ -24,6 +25,12 @@ SOURCE_ID = "docker-host"
 MONITOR_SITE = "monitor-dashboard"
 
 _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
+
+
+class ContainerActionRequest(BaseModel):
+    action: Literal["start", "stop", "restart"]
+
+
 _default_alert_settings = {
     "enabled": False,
     "recipients": [],
@@ -76,7 +83,7 @@ async def refresh_snapshot():
             if elapsed
             else 0,
             "source_online": True,
-            "read_only": True,
+            "read_only": is_monitor_container(container),
         }
         containers.append(container)
         file_store.append_record(
@@ -255,8 +262,19 @@ async def container_logs(key: str, tail: int = Query(100, ge=1, le=1000)):
 
 
 @app.post("/api/containers/{key}/action")
-async def container_action(key: str):
-    raise HTTPException(403, "Container controls are disabled in file-backed read-only mode")
+async def container_action(key: str, body: ContainerActionRequest):
+    container = next((row for row in _snapshot["containers"] if row["key"] == key), None)
+    if not container:
+        raise HTTPException(404, "Container not found")
+    if is_monitor_container(container):
+        raise HTTPException(403, "The monitoring service containers cannot be controlled")
+    try:
+        await docker_action(DOCKER_API_URL, container["id"], body.action)
+    except Exception as exc:
+        logger.warning("Container action %s failed for %s: %s", body.action, container["name"], exc)
+        raise HTTPException(502, f"Could not {body.action} container: {exc}") from exc
+    await refresh_snapshot()
+    return {"ok": True}
 
 
 @app.get("/api/traffic/sessions")
