@@ -48,7 +48,7 @@ def demux(raw):
 def api(method, path, body=None):
     req = urllib.request.Request(f"{API_URL}/api{path}", data=json.dumps(body).encode() if body is not None else None,
                                  method=method, headers={"Content-Type": "application/json", "X-Agent-Token": TOKEN,
-                                          "User-Agent": "Mozilla/5.0 (compatible; dockwatch-agent/1.0)"})
+                                          "User-Agent": "Mozilla/5.0 (compatible; expedite-international-agent/1.0)"})
     return json.loads(urllib.request.urlopen(req, timeout=20).read() or b"null")
 
 

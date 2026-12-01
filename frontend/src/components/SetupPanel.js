@@ -64,7 +64,7 @@ export function SetupPanel({ sources, onChange }) {
 
   return <div className="space-y-5">
     <div className="panel p-5"><div className="mb-5 flex items-center gap-3"><div className="rounded-lg bg-cyan-400/10 p-2 text-cyan-300"><Terminal size={19} /></div><div><h2 className="font-display text-2xl font-semibold text-slate-100">Connect your infrastructure</h2><p className="mt-1 text-sm text-slate-500">Choose an agent-based or direct Docker integration.</p></div></div>
-      <div className="grid gap-5 lg:grid-cols-2"><div className="space-y-3"><h3 className="text-sm font-medium text-slate-200">Server agent</h3><p className="text-xs leading-5 text-slate-500">Run this command on a Linux host with Docker access. Keep the token private.</p><CodeBlock value={`curl -fsSL "${agentScript}" -o dockwatch-agent.py && python3 dockwatch-agent.py`} testId="agent-script-code-block" /></div>
+      <div className="grid gap-5 lg:grid-cols-2"><div className="space-y-3"><h3 className="text-sm font-medium text-slate-200">Server agent</h3><p className="text-xs leading-5 text-slate-500">Run this command on a Linux host with Docker access. Keep the token private.</p><CodeBlock value={`curl -fsSL "${agentScript}" -o expedite-international-agent.py && python3 expedite-international-agent.py`} testId="agent-script-code-block" /></div>
         <div className="space-y-3"><h3 className="text-sm font-medium text-slate-200">Web tracking snippet</h3><p className="text-xs leading-5 text-slate-500">Add to each monitored website. Its hostname and page path are detected automatically and appear after the first visit.</p><CodeBlock value={trackingSnippet} testId="tracking-snippet-code-block" /></div>
       </div>
     </div>

@@ -163,7 +163,7 @@ async def lifespan(_app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Dockwatch live API", lifespan=lifespan)
+app = FastAPI(title="Expedite International live API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],

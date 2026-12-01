@@ -23,7 +23,7 @@ export function FleetHeader({ tab, setTab, overview, onRefresh }) {
             <Activity size={21} />
           </div>
           <div>
-            <p className="font-display text-xl font-bold tracking-wide text-slate-100">DOCKWATCH</p>
+            <p className="font-display text-xl font-bold tracking-wide text-slate-100">EXPEDITE INTERNATIONAL</p>
             <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-slate-500">Infrastructure monitor</p>
           </div>
         </div>

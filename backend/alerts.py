@@ -79,7 +79,7 @@ async def fire(kind: str, c: dict, source_name: str, message: str, cfg: dict) ->
 
 
 async def _fire(kind: str, c: dict, source_name: str, message: str, cfg: dict) -> None:
-    subject = f"[Dockwatch] {message}"
+    subject = f"[Expedite International] {message}"
     body = (f"{message}\n\nContainer: {c.get('name')}\nImage: {c.get('image')}\nServer: {source_name}\n"
             f"State: {c.get('state')} ({c.get('status')})\nCPU: {c.get('cpu', 0)}%\n"
             f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n")
@@ -150,8 +150,8 @@ async def write_settings(body: AlertSettings):
 @router.post("/test")
 async def test_email():
     cfg = await get_settings()
-    err = await send_email(cfg["recipients"], "[Dockwatch] Test alert",
-                           "This is a test alert from your Dockwatch dashboard. Email alerts are working.")
+    err = await send_email(cfg["recipients"], "[Expedite International] Test alert",
+                           "This is a test alert from your Expedite International dashboard. Email alerts are working.")
     if err:
         raise HTTPException(400, err)
     return {"ok": True, "sent_to": cfg["recipients"]}
