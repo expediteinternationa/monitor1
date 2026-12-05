@@ -10,6 +10,7 @@ import { TrafficSection } from "./components/TrafficSection";
 import { SetupPanel } from "./components/SetupPanel";
 import { SourcesStrip } from "./components/SourcesStrip";
 import { AlertsPanel } from "./components/AlertsPanel";
+import { InfrastructurePanel } from "./components/InfrastructurePanel";
 
 export default function App() {
   const [tab, setTab] = useState("overview");
@@ -29,6 +30,14 @@ export default function App() {
             <ServerLoadChart sources={sources} />
             <VisitorCharts />
           </>
+        )}
+        {tab === "infrastructure" && (
+          <InfrastructurePanel
+            sources={sources}
+            overview={overview}
+            containers={containers}
+            onNavigate={setTab}
+          />
         )}
         {tab === "containers" && <ContainersTable containers={containers} onRefresh={refresh} />}
         {tab === "traffic" && <TrafficSection />}
