@@ -16,7 +16,13 @@ container rebuilds.
 4. Keep `DASHBOARD_TLS_NAME` set to the VM's external IP (`146.148.93.33`) and
    `DASHBOARD_TLS_ALT_NAME` set to its internal IP (`10.128.0.2`) unless either
    IP changes or a DNS name is configured.
-5. Start the dashboard:
+5. Enable the Compute Engine API in the GCP project. Attach a service account to
+   the non-production VM with the `compute.instances.list` permission and the
+   `cloud-platform` OAuth scope. The inventory reader uses the VM metadata
+   service account; do not create or upload a service-account key. Leave
+   `GCP_PROJECT_ID` empty to discover the project from VM metadata, or set it
+   explicitly in `.env`.
+6. Start the dashboard:
 
    ```sh
    docker compose up -d --build
@@ -46,3 +52,8 @@ reachable at `https://10.128.0.2`.
 
 If the VM external IP changes, update `DASHBOARD_TLS_NAME` in `.env`, rebuild the
 container, and update the browser URL and firewall rule as needed.
+
+The GCP inventory refreshes every 60 seconds, so newly created or deleted VMs
+are reflected automatically. GCP reports instance state, machine type, zone,
+and network IPs. CPU and memory telemetry for other VMs requires a monitoring
+agent on those VMs.

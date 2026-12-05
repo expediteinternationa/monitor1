@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
 from file_store import file_store, parse_time
+from gcp_inventory import GcpInventoryError, list_gcp_instances
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -227,6 +228,22 @@ async def list_sources():
             "read_only": True,
         }
     ]
+
+
+@app.get("/api/gcp/instances")
+async def gcp_instances():
+    project_id = os.environ.get("GCP_PROJECT_ID") or None
+    try:
+        inventory = await list_gcp_instances(project_id)
+    except GcpInventoryError as exc:
+        logger.warning("GCP instance inventory unavailable: %s", exc)
+        return {
+            "available": False,
+            "project": project_id,
+            "instances": [],
+            "error": str(exc),
+        }
+    return {"available": True, **inventory, "error": None}
 
 
 @app.get("/api/hosts/history")

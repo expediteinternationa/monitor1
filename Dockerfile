@@ -23,7 +23,7 @@ WORKDIR /app
 COPY backend/requirements-live.txt ./
 RUN pip install --no-cache-dir -r requirements-live.txt
 
-COPY backend/docker_utils.py backend/file_store.py backend/live_server.py backend/tracker.js ./
+COPY backend/docker_utils.py backend/file_store.py backend/gcp_inventory.py backend/live_server.py backend/tracker.js ./
 COPY --from=frontend-build /frontend/build /usr/share/nginx/html
 COPY frontend/nginx.conf /etc/nginx/http.d/default.conf
 COPY supervisord.conf /etc/supervisor/conf.d/monitor1.conf

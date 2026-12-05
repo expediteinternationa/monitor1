@@ -61,12 +61,54 @@ function HostCard({ source }) {
   );
 }
 
+function GcpVmCard({ instance, telemetry }) {
+  const host = telemetry?.host || {};
+  const running = instance.status === "RUNNING";
+  const cpu = host.cpu == null ? "Agent required" : `${Number(host.cpu).toFixed(1)}%`;
+  const memory = host.mem_pct == null ? "Agent required" : `${Number(host.mem_pct).toFixed(1)}%`;
+  const environment = instance.labels?.environment || instance.labels?.env;
+  return (
+    <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid={`infra-gcp-vm-${instance.name}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="rounded-lg bg-stone-100 p-2 text-stone-600"><Server size={17} /></div>
+          <div className="min-w-0">
+            <h3 className="truncate text-sm font-semibold text-stone-800">{instance.name}</h3>
+            <p className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-wider text-stone-500">{environment || instance.machine_type || "Compute Engine VM"}</p>
+          </div>
+        </div>
+        <StateBadge tone={running ? "good" : "neutral"}>{instance.status}</StateBadge>
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-3">
+        <div className="rounded-md bg-[#f8f3eb] p-3">
+          <p className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-stone-500"><Cpu size={12} />CPU</p>
+          <p className="mt-1 truncate font-mono text-sm font-semibold text-stone-800">{cpu}</p>
+        </div>
+        <div className="rounded-md bg-[#f8f3eb] p-3">
+          <p className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-stone-500"><HardDrive size={12} />Memory</p>
+          <p className="mt-1 truncate font-mono text-sm font-semibold text-stone-800">{memory}</p>
+        </div>
+      </div>
+      <div className="mt-3 space-y-1 font-mono text-[10px] text-stone-500">
+        <p>Zone: {instance.zone || "Unknown"}</p>
+        <p>Internal: {instance.internal_ip || "—"} <span className="px-1">·</span> External: {instance.external_ip || "—"}</p>
+        {!telemetry && running && <p className="text-amber-700">Install a host agent for CPU and memory telemetry.</p>}
+      </div>
+    </article>
+  );
+}
+
 export function InfrastructurePanel({ sources, overview, containers, onNavigate }) {
   const [sessions] = usePoll("/traffic/sessions", 5000);
+  const [gcpInventory] = usePoll("/gcp/instances", 60_000);
   const rows = Array.isArray(sources) ? sources : [];
   const dockerRows = Array.isArray(containers) ? containers : [];
+  const containersLoaded = Array.isArray(containers);
+  const gcpInstances = Array.isArray(gcpInventory?.instances) ? gcpInventory.instances : [];
+  const gcpInventoryAvailable = gcpInventory?.available === true;
   const sessionRows = Array.isArray(sessions) ? sessions : [];
   const online = rows.filter((source) => source.online).length;
+  const runningVms = gcpInstances.filter((instance) => instance.status === "RUNNING").length;
   const running = dockerRows.filter((container) => container.state === "running").length;
   const siteGroups = new Map();
   const allVisitors = new Set();
@@ -106,15 +148,15 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
       <section className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-amber-700">Operations / Infrastructure</p>
-          <h1 className="mt-1 font-display text-3xl font-bold tracking-tight text-stone-900 sm:text-4xl">Infrastructure command center</h1>
+          <h1 className="mt-1 font-display text-xl font-bold tracking-wide text-stone-900">Infrastructure command center</h1>
           <p className="mt-2 max-w-3xl text-sm leading-6 text-stone-600">Monitor your GCP virtual machines, Docker workloads, websites, certificates, and firewall posture from one place.</p>
         </div>
         <StateBadge tone={online ? "good" : "waiting"}><Activity size={12} />{online} of {rows.length} sources reporting</StateBadge>
       </section>
 
       <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5" aria-label="Infrastructure summary">
-        <article className="panel p-4" data-testid="infra-kpi-vms"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">VM / data sources</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{rows.length}</p><p className="mt-1 text-xs text-stone-500">{online} online</p></article>
-        <article className="panel p-4" data-testid="infra-kpi-containers"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">Docker containers</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{overview?.containers ?? "—"}</p><p className="mt-1 text-xs text-stone-500">{running} running</p></article>
+        <article className="panel p-4" data-testid="infra-kpi-vms"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">GCP VMs</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{gcpInventoryAvailable ? gcpInstances.length : "—"}</p><p className="mt-1 text-xs text-stone-500">{gcpInventoryAvailable ? `${runningVms} running` : gcpInventory?.error ? "Inventory unavailable" : "Loading inventory"}</p></article>
+        <article className="panel p-4" data-testid="infra-kpi-containers"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">Docker containers</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{containersLoaded ? dockerRows.length : "—"}</p><p className="mt-1 text-xs text-stone-500">{containersLoaded ? `${running} running · ${dockerRows.length - running} stopped` : "Loading container status"}</p></article>
         <article className="panel p-4" data-testid="infra-kpi-websites"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">Live websites</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{liveSites.length}</p><p className="mt-1 text-xs text-stone-500">With active sessions</p></article>
         <article className="panel p-4" data-testid="infra-kpi-live-viewers"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">Live viewers</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{liveViewerCount}</p><p className="mt-1 text-xs text-stone-500">Unique active visitors</p></article>
         <article className="panel p-4" data-testid="infra-kpi-active-sessions"><p className="font-mono text-[10px] uppercase tracking-wider text-stone-500">Active sessions</p><p className="mt-2 font-mono text-2xl font-semibold text-stone-900">{sessionRows.length}</p><p className="mt-1 text-xs text-stone-500">Across all websites</p></article>
@@ -122,15 +164,25 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
 
       <section className="space-y-3">
         <div className="flex flex-wrap items-end justify-between gap-2">
-          <div><h2 className="font-display text-xl font-semibold text-stone-900">VM and host telemetry</h2><p className="mt-1 text-xs text-stone-500">Current sources available to this dashboard</p></div>
+          <div><h2 className="font-display text-xl font-semibold text-stone-900">GCP virtual machines</h2><p className="mt-1 text-xs text-stone-500">Project inventory auto-refreshes every 60 seconds</p></div>
           {lastSeen && <p className="font-mono text-[10px] text-stone-500">Latest report {fmtDuration(lastSeen)} ago</p>}
         </div>
-        {rows.length ? <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{rows.map((source) => <HostCard key={source.id} source={source} />)}</div> : (
-          <div className="panel flex flex-col items-center px-5 py-10 text-center">
-            <Server size={22} className="text-stone-400" />
-            <p className="mt-3 text-sm font-medium text-stone-700">No host telemetry received</p>
-            <p className="mt-1 max-w-lg text-xs leading-5 text-stone-500">Connect the dashboard VM or install the read-only monitoring agent on each GCP VM to report CPU, memory, uptime, disk, Docker, and service health.</p>
-            <button type="button" onClick={() => onNavigate("setup")} className="mt-4 inline-flex items-center gap-2 rounded-lg border border-amber-700/25 bg-amber-700/5 px-3 py-2 text-xs font-medium text-amber-800 transition hover:bg-amber-700/10" data-testid="btn-infra-open-setup">Open setup <ArrowRight size={14} /></button>
+        {gcpInventoryAvailable ? (
+          gcpInstances.length ? <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{gcpInstances.map((instance) => {
+            const telemetry = rows.find((source) => source.name?.toLowerCase() === instance.name.toLowerCase());
+            return <GcpVmCard key={instance.id} instance={instance} telemetry={telemetry} />;
+          })}</div> : <div className="panel px-5 py-8 text-center text-sm text-stone-500">No Compute Engine VMs were found in project {gcpInventory.project}.</div>
+        ) : (
+          <div className="panel space-y-3 p-5" data-testid="infra-gcp-inventory-error">
+            <div className="flex items-start gap-3">
+              <CircleHelp size={18} className="mt-0.5 shrink-0 text-amber-700" />
+              <div><p className="text-sm font-medium text-stone-800">{gcpInventory ? "GCP VM inventory is unavailable" : "Loading GCP VM inventory"}</p>
+                <p className="mt-1 text-xs leading-5 text-stone-600">{gcpInventory?.error || "Waiting for the GCP Compute Engine API."}</p>
+                <p className="mt-2 text-xs leading-5 text-stone-500">Attach a VM service account with the <code className="font-mono">compute.instances.list</code> permission, enable the Compute Engine API, and allow the VM's cloud-platform OAuth scope.</p>
+              </div>
+            </div>
+            {rows.length > 0 && <div className="grid gap-3 border-t border-[#f3eadc] pt-3 md:grid-cols-2 xl:grid-cols-3">{rows.map((source) => <HostCard key={source.id} source={source} />)}</div>}
+            <button type="button" onClick={() => onNavigate("setup")} className="inline-flex items-center gap-2 rounded-lg border border-amber-700/25 bg-amber-700/5 px-3 py-2 text-xs font-medium text-amber-800 transition hover:bg-amber-700/10" data-testid="btn-infra-open-setup">Open setup <ArrowRight size={14} /></button>
           </div>
         )}
       </section>
