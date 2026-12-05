@@ -25,11 +25,17 @@ services:
       DOCKER_API_URL: http://docker-api:2375
       HOST_PROC_ROOT: /host/proc
       DATA_DIR: /data
+      DASHBOARD_USER: ${DASHBOARD_USER:?Set DASHBOARD_USER in the root .env file}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?Set a strong DASHBOARD_PASSWORD in the root .env file}
+      DASHBOARD_TLS_NAME: ${DASHBOARD_TLS_NAME:?Set DASHBOARD_TLS_NAME in the root .env file}
+      DASHBOARD_TLS_ALT_NAME: ${DASHBOARD_TLS_ALT_NAME:-}
     volumes:
       - ./data:/data
       - /proc:/host/proc:ro
+      - dashboard-tls:/etc/nginx/ssl
     ports:
-      - "127.0.0.1:3000:80"
+      - "${MONITOR_BIND_ADDRESS:-0.0.0.0}:${MONITOR_HTTP_PORT:-80}:80"
+      - "${MONITOR_BIND_ADDRESS:-0.0.0.0}:${MONITOR_HTTPS_PORT:-443}:443"
     depends_on:
       - docker-api
     healthcheck:
@@ -37,7 +43,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1/api/health', timeout=3).read()"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health', timeout=3).read()"
       interval: 15s
       timeout: 5s
       retries: 5
@@ -50,3 +56,6 @@ services:
 networks:
   monitor-internal:
     internal: true
+
+volumes:
+  dashboard-tls:
