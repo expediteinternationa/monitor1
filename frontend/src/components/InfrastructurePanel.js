@@ -62,10 +62,12 @@ function HostCard({ source }) {
 }
 
 function GcpVmCard({ instance, telemetry }) {
-  const host = telemetry?.host || {};
+  const telemetryOnline = Boolean(telemetry?.online);
+  const host = telemetryOnline ? telemetry?.host || {} : {};
   const running = instance.status === "RUNNING";
-  const cpu = host.cpu == null ? "Agent required" : `${Number(host.cpu).toFixed(1)}%`;
-  const memory = host.mem_pct == null ? "Agent required" : `${Number(host.mem_pct).toFixed(1)}%`;
+  const missingMetrics = telemetry ? "Agent offline" : "Agent required";
+  const cpu = host.cpu == null ? missingMetrics : `${Number(host.cpu).toFixed(1)}%`;
+  const memory = host.mem_pct == null ? missingMetrics : `${Number(host.mem_pct).toFixed(1)}%`;
   const environment = instance.labels?.environment || instance.labels?.env;
   return (
     <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid={`infra-gcp-vm-${instance.name}`}>
@@ -92,7 +94,7 @@ function GcpVmCard({ instance, telemetry }) {
       <div className="mt-3 space-y-1 font-mono text-[10px] text-stone-500">
         <p>Zone: {instance.zone || "Unknown"}</p>
         <p>Internal: {instance.internal_ip || "—"} <span className="px-1">·</span> External: {instance.external_ip || "—"}</p>
-        {!telemetry && running && <p className="text-amber-700">Install a host agent for CPU and memory telemetry.</p>}
+        {!telemetryOnline && running && <p className="text-amber-700">{telemetry ? "Agent is offline. Check its service and network access." : "Register this VM in Setup and install its agent."}</p>}
       </div>
     </article>
   );
@@ -101,12 +103,14 @@ function GcpVmCard({ instance, telemetry }) {
 export function InfrastructurePanel({ sources, overview, containers, onNavigate }) {
   const [sessions] = usePoll("/traffic/sessions", 5000);
   const [gcpInventory] = usePoll("/gcp/instances", 60_000);
+  const [websiteChecks] = usePoll("/sites", 60_000);
   const rows = Array.isArray(sources) ? sources : [];
   const dockerRows = Array.isArray(containers) ? containers : [];
   const containersLoaded = Array.isArray(containers);
   const gcpInstances = Array.isArray(gcpInventory?.instances) ? gcpInventory.instances : [];
   const gcpInventoryAvailable = gcpInventory?.available === true;
   const sessionRows = Array.isArray(sessions) ? sessions : [];
+  const monitoredSites = Array.isArray(websiteChecks) ? websiteChecks : [];
   const online = rows.filter((source) => source.online).length;
   const runningVms = gcpInstances.filter((instance) => instance.status === "RUNNING").length;
   const running = dockerRows.filter((container) => container.state === "running").length;
@@ -218,11 +222,19 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
       </section>
 
       <section className="space-y-3">
-        <div><h2 className="font-display text-xl font-semibold text-stone-900">Websites, certificates, and firewall</h2><p className="mt-1 text-xs text-stone-500">These checks need their respective monitoring integrations before results can be reported.</p></div>
-        <div className="grid gap-3 xl:grid-cols-3">
-          <RequirementCard icon={Activity} title="Website availability" description="HTTP status, response time, and last-check timestamp for each URL." needs="Requires a configured list of website URLs and an HTTP probe on the monitoring VM." testId="infra-websites-unconfigured" />
-          <RequirementCard icon={LockKeyhole} title="TLS certificates" description="Certificate validity, issuer, expiry date, and days remaining." needs="Requires HTTPS probes for the configured website URLs. No expiry values are fabricated." testId="infra-certificates-unconfigured" />
-          <RequirementCard icon={Shield} title="Firewall posture" description="Linux firewall status plus GCP VPC firewall rules." needs="Requires a read-only VM agent for Linux rules and least-privilege GCP IAM access for VPC rules." testId="infra-firewall-unconfigured" />
+        <div><h2 className="font-display text-xl font-semibold text-stone-900">Websites, certificates, and firewall</h2><p className="mt-1 text-xs text-stone-500">Website checks and page analytics are available; TLS-expiry and firewall inventory need separate integrations.</p></div>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {monitoredSites.map((site) => <article key={site.id} className="panel p-4" data-testid={`infra-website-check-${site.id}`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0"><h3 className="truncate text-sm font-semibold text-stone-800">{site.name}</h3><p className="mt-1 truncate font-mono text-[10px] text-stone-500">{site.url}</p></div>
+              <StateBadge tone={site.check?.up ? "good" : site.check ? "waiting" : "neutral"}>{site.check ? (site.check.up ? "UP" : "DOWN") : "Checking"}</StateBadge>
+            </div>
+            <p className="mt-3 text-xs text-stone-600">{site.check?.status_code ? `HTTP ${site.check.status_code}` : site.check?.error || "Waiting for first check"}{site.check?.latency_ms != null ? ` · ${site.check.latency_ms} ms` : ""}</p>
+            <p className="mt-1 text-[10px] text-stone-500">Last check: {site.check?.checked_at ? fmtDuration(site.check.checked_at) + " ago" : "Not checked yet"}</p>
+          </article>)}
+          {!monitoredSites.length && <RequirementCard icon={Activity} title="Website availability" description="Monitor public HTTP(S) page response and status once per minute." needs="Add public page URLs in Setup. Private URLs and nonstandard ports are rejected." testId="infra-websites-unconfigured" />}
+          <RequirementCard icon={LockKeyhole} title="TLS certificates" description="Certificate validity, issuer, expiry date, and days remaining." needs="TLS expiry reporting is not enabled yet; no expiry values are fabricated." testId="infra-certificates-unconfigured" />
+          <RequirementCard icon={Shield} title="Firewall posture" description="Linux firewall status plus GCP VPC firewall rules." needs="GCP firewall rules require a separate read-only IAM integration." testId="infra-firewall-unconfigured" />
         </div>
       </section>
 
@@ -230,7 +242,7 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="rounded-lg bg-stone-100 p-2 text-stone-600"><ShieldAlert size={18} /></div>
-            <div><h2 className="font-display text-xl font-semibold text-stone-900">Connection model</h2><p className="mt-1 max-w-3xl text-sm leading-6 text-stone-600">Use a read-only outbound agent on the production and non-production VMs. It reports to the dashboard over HTTPS, so inbound SSH and stored VM passwords are not required. Internal IPs are only needed if you choose a network-based check that cannot use an agent.</p></div>
+            <div><h2 className="font-display text-xl font-semibold text-stone-900">Connection model</h2><p className="mt-1 max-w-3xl text-sm leading-6 text-stone-600">Each VM agent reports over HTTPS and accepts only start, stop, restart, and log requests. Because container control requires Docker socket access, the agent is highly privileged. Keep tokens secret and restrict dashboard ingress; no inbound SSH is required.</p></div>
           </div>
           <button type="button" onClick={() => onNavigate("setup")} className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-[#eadfce] bg-[#fffdfa] px-3 py-2 text-xs font-medium text-stone-700 transition hover:bg-[#f8f3eb]" data-testid="btn-infra-setup">Review setup <ArrowRight size={14} /></button>
         </div>

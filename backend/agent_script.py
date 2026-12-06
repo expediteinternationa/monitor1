@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 # Docker Monitor agent: reports container + host stats every INTERVAL seconds. Stdlib only.
-import http.client, json, os, socket, socket as _s, threading, time, urllib.request
+import http.client, json, os, re, socket, socket as _s, ssl, threading, time, urllib.request
 
 API_URL = os.environ.get("DM_API_URL", "__API_URL__")
 TOKEN = os.environ.get("DM_TOKEN", "__TOKEN__")
 NAME = os.environ.get("DM_NAME", socket.gethostname())
-INTERVAL = int(os.environ.get("DM_INTERVAL", "10"))
+INTERVAL = int(os.environ.get("DM_INTERVAL", "15"))
 SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 PROC = os.environ.get("PROC_ROOT", "/proc")
+TLS_CONTEXT = ssl.create_default_context(cafile=os.environ.get("DM_CA_CERT") or None)
+API_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=TLS_CONTEXT),
+)
 
 
 class UnixConn(http.client.HTTPConnection):
@@ -49,14 +54,17 @@ def api(method, path, body=None):
     req = urllib.request.Request(f"{API_URL}/api{path}", data=json.dumps(body).encode() if body is not None else None,
                                  method=method, headers={"Content-Type": "application/json", "X-Agent-Token": TOKEN,
                                           "User-Agent": "Mozilla/5.0 (compatible; expedite-international-agent/1.0)"})
-    return json.loads(urllib.request.urlopen(req, timeout=20).read() or b"null")
+    return json.loads(API_OPENER.open(req, timeout=20).read() or b"null")
 
 
 def run_command(cmd):
     cid, action = cmd["container_id"], cmd["action"]
     try:
+        if action not in {"logs", "start", "stop", "restart"} or not re.fullmatch(r"[a-fA-F0-9]{12,64}", cid):
+            raise ValueError("Unsupported container command")
         if action == "logs":
-            status, data = draw("GET", f"/containers/{cid}/logs?stdout=1&stderr=1&timestamps=1&tail={int(cmd.get('tail') or 200)}")
+            tail = max(1, min(int(cmd.get("tail") or 100), 1000))
+            status, data = draw("GET", f"/containers/{cid}/logs?stdout=1&stderr=1&timestamps=1&tail={tail}")
             ok, out = status == 200, demux(data)
         else:
             q = "" if action == "start" else "?t=10"
@@ -71,10 +79,9 @@ def run_command(cmd):
 
 
 def command_loop():
-    from urllib.parse import quote
     while True:
         try:
-            for cmd in api("GET", f"/agent/commands?name={quote(NAME)}") or []:
+            for cmd in api("GET", "/agent/commands") or []:
                 threading.Thread(target=run_command, args=(cmd,)).start()
         except Exception as e:
             print("command poll failed:", e, flush=True)
@@ -219,9 +226,10 @@ def container_info(c, out):
                         mem_limit=m.get("limit", 0), net_rx=sum(n.get("rx_bytes", 0) for n in nets),
                         net_tx=sum(n.get("tx_bytes", 0) for n in nets))
             pid = dget(f"/containers/{c['Id']}/json").get("State", {}).get("Pid")
-            if pid:
-                item["traffic"] = connections(pid)
             item["port_health"] = port_health(pid, item["ports"], "unknown")
+            for check in item["port_health"]:
+                check.pop("remote_ips", None)
+                check.pop("top_ips", None)
         except Exception as e:
             item["error"] = str(e)
     out.append(item)

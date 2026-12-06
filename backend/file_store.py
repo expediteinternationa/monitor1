@@ -1,7 +1,10 @@
 import json
+import hashlib
 import logging
 import os
+import secrets
 import threading
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -25,6 +28,10 @@ class FileStore:
         self.root = Path(root)
         self.sessions_path = self.root / "sessions.json"
         self.alert_settings_path = self.root / "alert-settings.json"
+        self.agents_path = self.root / "agents.json"
+        self.agent_commands_path = self.root / "agent-commands.json"
+        self.sites_path = self.root / "sites.json"
+        self.site_checks_path = self.root / "site-checks.json"
         self._lock = threading.RLock()
         for directory in ("pageviews", "metrics"):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
@@ -193,6 +200,234 @@ class FileStore:
     def save_alert_settings(self, settings: dict):
         with self._lock:
             self._write_json(self.alert_settings_path, {**settings, "smtp_configured": False})
+
+    @staticmethod
+    def _agent_token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_agent(self, name: str) -> dict:
+        display_name = self._text(name, 100).strip()
+        if not display_name:
+            raise ValueError("Agent name is required")
+        token = secrets.token_urlsafe(32)
+        agent_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            if not isinstance(agents, dict):
+                raise RuntimeError(f"Invalid agent data in {self.agents_path}")
+            if len(agents) >= 100:
+                raise ValueError("A maximum of 100 VM agents can be registered")
+            agents[agent_id] = {
+                "id": agent_id,
+                "name": display_name,
+                "token_hash": self._agent_token_hash(token),
+                "created_at": now,
+                "last_seen": None,
+                "host": {},
+                "containers": [],
+            }
+            self._write_json(self.agents_path, agents)
+        return {"id": agent_id, "name": display_name, "token": token, "created_at": now}
+
+    def authenticate_agent(self, token: str | None) -> str | None:
+        if not token:
+            return None
+        token_hash = self._agent_token_hash(token)
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            if not isinstance(agents, dict):
+                raise RuntimeError(f"Invalid agent data in {self.agents_path}")
+            for agent_id, agent in agents.items():
+                if secrets.compare_digest(agent.get("token_hash", ""), token_hash):
+                    return agent_id
+        return None
+
+    def agents(self) -> list[dict]:
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            if not isinstance(agents, dict):
+                raise RuntimeError(f"Invalid agent data in {self.agents_path}")
+            return [
+                {key: value for key, value in agent.items() if key != "token_hash"}
+                for agent in agents.values()
+            ]
+
+    def agent(self, agent_id: str) -> dict | None:
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            if not isinstance(agents, dict):
+                raise RuntimeError(f"Invalid agent data in {self.agents_path}")
+            agent = agents.get(agent_id)
+            return dict(agent) if agent else None
+
+    def report_agent(self, agent_id: str, host: dict, containers: list[dict]) -> dict:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            if not isinstance(agents, dict) or agent_id not in agents:
+                raise KeyError(agent_id)
+            agent = agents[agent_id]
+            agent.update({"host": host, "containers": containers, "last_seen": now})
+            self._write_json(self.agents_path, agents)
+        return dict(agent)
+
+    def delete_agent(self, agent_id: str) -> bool:
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            commands = self._read_json(self.agent_commands_path, {})
+            if not isinstance(agents, dict) or not isinstance(commands, dict):
+                raise RuntimeError("Invalid agent registry data")
+            if agent_id not in agents:
+                return False
+            del agents[agent_id]
+            commands = {
+                command_id: command
+                for command_id, command in commands.items()
+                if command.get("agent_id") != agent_id
+            }
+            self._write_json(self.agents_path, agents)
+            self._write_json(self.agent_commands_path, commands)
+        return True
+
+    def create_agent_command(
+        self,
+        agent_id: str,
+        container_id: str,
+        action: str,
+        tail: int = 100,
+    ) -> dict:
+        if action not in {"start", "stop", "restart", "logs"}:
+            raise ValueError("Unsupported agent command")
+        with self._lock:
+            agents = self._read_json(self.agents_path, {})
+            commands = self._read_json(self.agent_commands_path, {})
+            if not isinstance(agents, dict) or not isinstance(commands, dict):
+                raise RuntimeError("Invalid agent registry data")
+            agent = agents.get(agent_id)
+            if not agent:
+                raise KeyError(agent_id)
+            if not any(row.get("id") == container_id for row in agent.get("containers", [])):
+                raise ValueError("Container is not registered to this agent")
+            now = datetime.now(timezone.utc)
+            last_seen = agent.get("last_seen")
+            if not last_seen or not self._is_recent(last_seen, now - timedelta(seconds=45)):
+                raise TimeoutError("Agent is offline")
+            command_id = uuid.uuid4().hex
+            command = {
+                "id": command_id,
+                "agent_id": agent_id,
+                "container_id": container_id,
+                "action": action,
+                "tail": max(1, min(int(tail), 1000)),
+                "status": "pending",
+                "created_at": now.isoformat(),
+            }
+            commands[command_id] = command
+            if len(commands) > 500:
+                commands = dict(list(commands.items())[-500:])
+            self._write_json(self.agent_commands_path, commands)
+        return command
+
+    def claim_agent_commands(self, agent_id: str) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        lease_cutoff = now - timedelta(seconds=45)
+        with self._lock:
+            commands = self._read_json(self.agent_commands_path, {})
+            if not isinstance(commands, dict):
+                raise RuntimeError(f"Invalid command data in {self.agent_commands_path}")
+            ready = []
+            for command in commands.values():
+                if command.get("agent_id") != agent_id or command.get("status") in {"complete", "failed"}:
+                    continue
+                dispatched_at = command.get("dispatched_at")
+                if command.get("status") == "dispatched" and self._is_recent(dispatched_at, lease_cutoff):
+                    continue
+                command.update({"status": "dispatched", "dispatched_at": now.isoformat()})
+                ready.append(dict(command))
+            if ready:
+                self._write_json(self.agent_commands_path, commands)
+        return ready
+
+    def complete_agent_command(
+        self,
+        agent_id: str,
+        command_id: str,
+        ok: bool,
+        output: str,
+    ) -> bool:
+        with self._lock:
+            commands = self._read_json(self.agent_commands_path, {})
+            if not isinstance(commands, dict):
+                raise RuntimeError(f"Invalid command data in {self.agent_commands_path}")
+            command = commands.get(command_id)
+            if not command or command.get("agent_id") != agent_id:
+                return False
+            command.update({
+                "status": "complete" if ok else "failed",
+                "output": self._text(output, 32_000),
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            })
+            self._write_json(self.agent_commands_path, commands)
+        return True
+
+    def agent_command(self, command_id: str, agent_id: str | None = None) -> dict | None:
+        with self._lock:
+            commands = self._read_json(self.agent_commands_path, {})
+            if not isinstance(commands, dict):
+                raise RuntimeError(f"Invalid command data in {self.agent_commands_path}")
+            command = commands.get(command_id)
+            if command and (agent_id is None or command.get("agent_id") == agent_id):
+                return dict(command)
+        return None
+
+    def add_site(self, name: str, url: str) -> dict:
+        display_name = self._text(name, 100).strip()
+        address = self._text(url, 2048).strip()
+        if not display_name or not address:
+            raise ValueError("Site name and URL are required")
+        with self._lock:
+            sites = self._read_json(self.sites_path, {})
+            if not isinstance(sites, dict):
+                raise RuntimeError(f"Invalid site data in {self.sites_path}")
+            if len(sites) >= 100:
+                raise ValueError("A maximum of 100 website URLs can be monitored")
+            if any(row.get("url") == address for row in sites.values()):
+                raise ValueError("This URL is already monitored")
+            site = {"id": uuid.uuid4().hex, "name": display_name, "url": address, "created_at": datetime.now(timezone.utc).isoformat()}
+            sites[site["id"]] = site
+            self._write_json(self.sites_path, sites)
+        return site
+
+    def sites(self) -> list[dict]:
+        with self._lock:
+            sites = self._read_json(self.sites_path, {})
+            checks = self._read_json(self.site_checks_path, {})
+            if not isinstance(sites, dict) or not isinstance(checks, dict):
+                raise RuntimeError("Invalid website monitoring data")
+            return [{**site, "check": checks.get(site["id"])} for site in sites.values()]
+
+    def delete_site(self, site_id: str) -> bool:
+        with self._lock:
+            sites = self._read_json(self.sites_path, {})
+            checks = self._read_json(self.site_checks_path, {})
+            if not isinstance(sites, dict) or not isinstance(checks, dict):
+                raise RuntimeError("Invalid website monitoring data")
+            if site_id not in sites:
+                return False
+            del sites[site_id]
+            checks.pop(site_id, None)
+            self._write_json(self.sites_path, sites)
+            self._write_json(self.site_checks_path, checks)
+        return True
+
+    def record_site_check(self, site_id: str, result: dict):
+        with self._lock:
+            checks = self._read_json(self.site_checks_path, {})
+            if not isinstance(checks, dict):
+                raise RuntimeError(f"Invalid website check data in {self.site_checks_path}")
+            checks[site_id] = result
+            self._write_json(self.site_checks_path, checks)
 
     def prune(self):
         now = datetime.now(timezone.utc)

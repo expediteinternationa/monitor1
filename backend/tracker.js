@@ -4,6 +4,12 @@
   var api = s.src.split("/api/t.js")[0] + "/api/track";
   var site = s.getAttribute("data-site") || location.hostname;
   var container = s.getAttribute("data-container") || "";
+  function safeReferrer() {
+    try {
+      var ref = new URL(document.referrer);
+      return ref.origin + ref.pathname;
+    } catch (e) { return ""; }
+  }
   function id(store, key) {
     try {
       var v = store.getItem(key);
@@ -17,15 +23,15 @@
   function send(type) {
     var body = JSON.stringify({
       type: type, site: site, container: container, session_id: sid, visitor_id: vid, user: String(user()),
-      page: location.pathname + location.search, url: location.href, title: document.title,
-      referrer: document.referrer, screen: screen.width + "x" + screen.height,
+      page: location.pathname, title: document.title,
+      referrer: safeReferrer(), screen: screen.width + "x" + screen.height,
       lang: navigator.language, tz: (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || ""
     });
     if (navigator.sendBeacon) navigator.sendBeacon(api, body);
     else fetch(api, { method: "POST", body: body, keepalive: true });
   }
-  var last = location.href;
-  function check() { if (location.href !== last) { last = location.href; send("view"); } }
+  var last = location.pathname;
+  function check() { if (location.pathname !== last) { last = location.pathname; send("view"); } }
   ["pushState", "replaceState"].forEach(function (m) {
     var o = history[m];
     history[m] = function () { var r = o.apply(this, arguments); setTimeout(check, 0); return r; };

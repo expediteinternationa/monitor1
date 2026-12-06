@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, ExternalLink, Plus, Server, Terminal, Trash2 } from "lucide-react";
 import { BACKEND_URL, api } from "../lib/api";
+import { RemoteMonitoringSetup } from "./RemoteMonitoringSetup";
 
 function CodeBlock({ value, testId }) {
   const [copied, setCopied] = useState(false);
@@ -31,10 +32,11 @@ export function SetupPanel({ sources, onChange }) {
 
   if (settings?.mode === "file-backed") {
     return <div className="space-y-5">
+      <RemoteMonitoringSetup />
       <section className="panel space-y-3 p-5">
         <h2 className="font-display text-xl font-semibold text-slate-100">File-backed monitoring</h2>
         <p className="text-sm text-slate-500">Docker telemetry refreshes every 5 seconds. Visitor sessions, pageviews, alert settings, and recent metrics are stored locally under <code>./data</code>.</p>
-        <p className="text-sm text-slate-500">Add this snippet to each website you want to track. Its hostname and current page are detected automatically, and will appear after the first visit. The dashboard URL must be reachable from visitors' browsers; the default localhost URL is for local testing only.</p>
+        <p className="text-sm text-slate-500">Add this snippet to each website you want to track. It reports hostname, page path, active sessions, and visitor counts; query strings are omitted. Each site appears after its first visit. The dashboard URL must be reachable from visitors' browsers; the default localhost URL is for local testing only.</p>
         <CodeBlock value={trackingSnippet} testId="tracking-snippet-code-block" />
         <p className="text-xs text-slate-500">Container actions remain disabled because Docker access is read-only.</p>
         {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}

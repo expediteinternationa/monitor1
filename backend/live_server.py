@@ -1,13 +1,15 @@
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
@@ -15,6 +17,7 @@ from pydantic import BaseModel, Field
 from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
 from file_store import file_store, parse_time
 from gcp_inventory import GcpInventoryError, list_gcp_instances
+from site_checks import _public_addresses, check_public_url, parse_public_url
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -30,6 +33,42 @@ _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
 
 class ContainerActionRequest(BaseModel):
     action: Literal["start", "stop", "restart"]
+
+
+class AgentRegistration(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class AgentContainer(BaseModel):
+    id: str = Field(min_length=12, max_length=64, pattern=r"^[a-fA-F0-9]+$")
+    name: str = Field(max_length=255)
+    image: str | None = Field(default=None, max_length=500)
+    state: str | None = Field(default=None, max_length=40)
+    status: str | None = Field(default=None, max_length=255)
+    created: int | None = None
+    cpu: float = Field(default=0, ge=0, le=10000)
+    mem_used: int = Field(default=0, ge=0)
+    mem_limit: int = Field(default=0, ge=0)
+    net_rx: int = Field(default=0, ge=0)
+    net_tx: int = Field(default=0, ge=0)
+    ports: list[dict] = Field(default_factory=list, max_length=64)
+    port_health: list[dict] = Field(default_factory=list, max_length=64)
+
+
+class AgentReport(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    host: dict = Field(max_length=64)
+    containers: list[AgentContainer] = Field(max_length=500)
+
+
+class AgentCommandResult(BaseModel):
+    ok: bool
+    output: str = Field(default="", max_length=32_000)
+
+
+class SiteCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    url: str = Field(min_length=1, max_length=2048)
 
 
 _default_alert_settings = {
@@ -144,6 +183,20 @@ async def prune_loop():
         file_store.prune()
 
 
+async def website_check_loop():
+    while True:
+        sites = file_store.sites()
+        semaphore = asyncio.Semaphore(20)
+
+        async def check(site):
+            async with semaphore:
+                return site["id"], await check_public_url(site["url"])
+
+        for site_id, result in await asyncio.gather(*(check(site) for site in sites)):
+            file_store.record_site_check(site_id, result)
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     file_store.prune()
@@ -151,6 +204,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(poll_loop()),
         asyncio.create_task(traffic_snapshot_loop()),
         asyncio.create_task(prune_loop()),
+        asyncio.create_task(website_check_loop()),
     ]
     try:
         yield
@@ -178,6 +232,78 @@ def source_online():
     return bool(updated_at and (datetime.now(timezone.utc) - updated_at).total_seconds() < POLL_INTERVAL * 3)
 
 
+def _agent_is_online(agent: dict) -> bool:
+    last_seen = agent.get("last_seen")
+    if not last_seen:
+        return False
+    try:
+        return parse_time(last_seen) >= datetime.now(timezone.utc) - timedelta(seconds=45)
+    except (TypeError, ValueError):
+        return False
+
+
+def _agent_sources() -> list[dict]:
+    sources = []
+    for agent in file_store.agents():
+        host = dict(agent.get("host") or {})
+        host["hostname"] = agent["name"]
+        sources.append({
+            "id": f"agent-{agent['id']}",
+            "agent_id": agent["id"],
+            "name": agent["name"],
+            "kind": "agent",
+            "online": _agent_is_online(agent),
+            "host": host,
+            "last_seen": agent.get("last_seen"),
+            "read_only": False,
+        })
+    return sources
+
+
+def _agent_containers() -> list[dict]:
+    containers = []
+    for agent in file_store.agents():
+        source_id = f"agent-{agent['id']}"
+        online = _agent_is_online(agent)
+        for raw in agent.get("containers") or []:
+            container = dict(raw)
+            container.update({
+                "key": f"{source_id}:{container['id']}",
+                "source_id": source_id,
+                "source_name": agent["name"],
+                "source_online": online,
+                "read_only": is_monitor_container(container),
+                "mem_pct": round(container["mem_used"] / container["mem_limit"] * 100, 2)
+                if container.get("mem_limit") else 0,
+                "rx_rate": 0,
+                "tx_rate": 0,
+            })
+            containers.append(container)
+    return containers
+
+
+def _all_containers() -> list[dict]:
+    return [*_snapshot["containers"], *_agent_containers()]
+
+
+def _find_container(key: str) -> dict | None:
+    return next((row for row in _all_containers() if row["key"] == key), None)
+
+
+async def _wait_for_agent_command(command_id: str, agent_id: str, timeout: float = 30) -> dict:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        command = file_store.agent_command(command_id, agent_id)
+        if not command:
+            raise HTTPException(404, "Agent command no longer exists")
+        if command["status"] == "complete":
+            return command
+        if command["status"] == "failed":
+            raise HTTPException(502, command.get("output") or "Remote container action failed")
+        await asyncio.sleep(0.25)
+    raise HTTPException(504, "The production agent did not respond in time")
+
+
 @app.get("/api/health")
 async def health():
     return {
@@ -190,26 +316,32 @@ async def health():
 
 @app.get("/api/overview")
 async def overview():
-    containers = _snapshot["containers"]
+    containers = _all_containers()
     monitored_containers = [
         container for container in containers
         if not is_monitor_container(container)
     ]
-    online = source_online()
+    sources = [{"online": source_online()}, *_agent_sources()]
+    active_hosts = []
+    if source_online():
+        active_hosts.append(_snapshot["host"])
+    active_hosts.extend(agent["host"] for agent in file_store.agents() if _agent_is_online(agent))
+    cpu_values = [float(host["cpu"]) for host in active_hosts if host.get("cpu") is not None]
+    memory_values = [float(host["mem_pct"]) for host in active_hosts if host.get("mem_pct") is not None]
     return {
-        "sources": 1,
-        "sources_online": int(online),
+        "sources": len(sources),
+        "sources_online": sum(bool(source["online"]) for source in sources),
         "containers": len(monitored_containers),
         "running": sum(container["state"] == "running" for container in monitored_containers),
         "stopped": sum(container["state"] != "running" for container in monitored_containers),
-        "cpu": _snapshot["host"].get("cpu", 0),
-        "mem_pct": _snapshot["host"].get("mem_pct", 0),
+        "cpu": round(sum(cpu_values) / len(cpu_values), 1) if cpu_values else 0,
+        "mem_pct": round(sum(memory_values) / len(memory_values), 1) if memory_values else 0,
     }
 
 
 @app.get("/api/containers")
 async def list_containers():
-    return _snapshot["containers"]
+    return _all_containers()
 
 
 @app.get("/api/sources")
@@ -226,7 +358,8 @@ async def list_sources():
             "last_seen": _snapshot["updated_at"].isoformat() if _snapshot["updated_at"] else None,
             "error": _snapshot["error"],
             "read_only": True,
-        }
+        },
+        *_agent_sources(),
     ]
 
 
@@ -246,14 +379,161 @@ async def gcp_instances():
     return {"available": True, **inventory, "error": None}
 
 
+@app.get("/api/agents")
+async def list_agents():
+    return [
+        {**agent, "online": _agent_is_online(agent)}
+        for agent in file_store.agents()
+    ]
+
+
+@app.post("/api/agents")
+async def register_agent(body: AgentRegistration):
+    try:
+        return file_store.create_agent(body.name.strip())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/agents/{agent_id}")
+async def revoke_agent(agent_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", agent_id):
+        raise HTTPException(400, "Invalid agent ID")
+    if not file_store.delete_agent(agent_id):
+        raise HTTPException(404, "Agent not found")
+    return {"ok": True}
+
+
+def _require_agent(token: str | None) -> str:
+    agent_id = file_store.authenticate_agent(token)
+    if not agent_id:
+        raise HTTPException(401, "Invalid or revoked agent token")
+    return agent_id
+
+
+@app.get("/api/agent/script.py", response_class=PlainTextResponse)
+async def download_agent_script(request: Request, x_agent_token: str | None = Header(default=None)):
+    agent_id = _require_agent(x_agent_token)
+    if not file_store.agent(agent_id):
+        raise HTTPException(401, "Agent has been revoked")
+    script_path = Path(__file__).with_name("agent_script.py")
+    try:
+        script = script_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.error("Could not read agent script: %s", exc)
+        raise HTTPException(500, "Agent script is unavailable") from exc
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+    if scheme.lower() != "https":
+        raise HTTPException(400, "Agent setup requires HTTPS")
+    host = request.headers.get("host")
+    if not host:
+        raise HTTPException(400, "Dashboard host is unavailable")
+    base_url = f"{scheme}://{host}".rstrip("/")
+    return (
+        script.replace("__API_URL__", base_url)
+        .replace("__TOKEN__", x_agent_token)
+    )
+
+
+@app.post("/api/agent/report")
+async def agent_report(body: AgentReport, x_agent_token: str | None = Header(default=None)):
+    agent_id = _require_agent(x_agent_token)
+    agent = file_store.agent(agent_id)
+    if not agent:
+        raise HTTPException(401, "Agent has been revoked")
+    host_string_fields = {"os", "docker_version"}
+    host_numeric_fields = {
+        "cpus", "cpu", "mem_total", "mem_used", "mem_pct", "load1", "load5", "load15",
+    }
+    host = {}
+    for key, value in body.host.items():
+        if key in host_string_fields and isinstance(value, str):
+            host[key] = value[:255]
+        elif (
+            key in host_numeric_fields
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            host[key] = value
+    host["hostname"] = agent["name"]
+    containers = [container.model_dump() for container in body.containers]
+    containers = [
+        {**container, "read_only": is_monitor_container(container)}
+        for container in containers
+    ]
+    try:
+        file_store.report_agent(agent_id, host, containers)
+    except KeyError as exc:
+        raise HTTPException(401, "Agent has been revoked") from exc
+
+    now = datetime.now(timezone.utc).isoformat()
+    source_id = f"agent-{agent_id}"
+    file_store.append_record(
+        "host-metrics",
+        {"ts": now, "key": source_id, "cpu": host.get("cpu", 0), "mem_pct": host.get("mem_pct", 0)},
+    )
+    return {"ok": True}
+
+
+@app.get("/api/agent/commands")
+async def agent_commands(x_agent_token: str | None = Header(default=None)):
+    agent_id = _require_agent(x_agent_token)
+    return [
+        {key: command[key] for key in ("id", "container_id", "action", "tail")}
+        for command in file_store.claim_agent_commands(agent_id)
+    ]
+
+
+@app.post("/api/agent/commands/{command_id}/result")
+async def agent_command_result(
+    command_id: str,
+    body: AgentCommandResult,
+    x_agent_token: str | None = Header(default=None),
+):
+    agent_id = _require_agent(x_agent_token)
+    if not file_store.complete_agent_command(agent_id, command_id, body.ok, body.output):
+        raise HTTPException(404, "Command not found")
+    return {"ok": True}
+
+
+@app.get("/api/sites")
+async def list_sites():
+    return file_store.sites()
+
+
+@app.post("/api/sites")
+async def add_site(body: SiteCreate):
+    try:
+        _, host, port = parse_public_url(body.url)
+        await _public_addresses(host, port)
+        return file_store.add_site(body.name.strip(), body.url.strip())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(400, f"Could not validate website address: {exc}") from exc
+
+
+@app.delete("/api/sites/{site_id}")
+async def remove_site(site_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", site_id):
+        raise HTTPException(400, "Invalid website ID")
+    if not file_store.delete_site(site_id):
+        raise HTTPException(404, "Website not found")
+    return {"ok": True}
+
+
 @app.get("/api/hosts/history")
 async def host_history(
     source_id: str = Query(SOURCE_ID),
     minutes: int = Query(60, ge=5, le=1440),
 ):
-    if source_id != SOURCE_ID:
+    if source_id == SOURCE_ID:
+        return file_store.records_since("host-metrics", datetime.now(timezone.utc) - timedelta(minutes=minutes))[-1000:]
+    if not source_id.startswith("agent-"):
         return []
-    return file_store.records_since("host-metrics", datetime.now(timezone.utc) - timedelta(minutes=minutes))
+    records = file_store.records_since("host-metrics", datetime.now(timezone.utc) - timedelta(minutes=minutes))
+    return [row for row in records if row.get("key") == source_id][-1000:]
 
 
 @app.get("/api/containers/{key}/history")
@@ -268,9 +548,21 @@ async def container_history(key: str, minutes: int = Query(60, ge=5, le=1440)):
 
 @app.get("/api/containers/{key}/logs")
 async def container_logs(key: str, tail: int = Query(100, ge=1, le=1000)):
-    container = next((row for row in _snapshot["containers"] if row["key"] == key), None)
+    container = _find_container(key)
     if not container:
         raise HTTPException(404, "Container not found")
+    if container.get("source_id", "").startswith("agent-"):
+        if container.get("read_only"):
+            raise HTTPException(403, "Monitoring containers cannot be controlled")
+        agent_id = container["source_id"][len("agent-"):]
+        try:
+            command = file_store.create_agent_command(agent_id, container["id"], "logs", tail)
+        except TimeoutError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(404, str(exc)) from exc
+        result = await _wait_for_agent_command(command["id"], agent_id, timeout=10)
+        return {"logs": result.get("output", "")}
     try:
         logs = await docker_logs(DOCKER_API_URL, container["id"], tail)
     except Exception as exc:
@@ -280,11 +572,21 @@ async def container_logs(key: str, tail: int = Query(100, ge=1, le=1000)):
 
 @app.post("/api/containers/{key}/action")
 async def container_action(key: str, body: ContainerActionRequest):
-    container = next((row for row in _snapshot["containers"] if row["key"] == key), None)
+    container = _find_container(key)
     if not container:
         raise HTTPException(404, "Container not found")
-    if is_monitor_container(container):
+    if container.get("read_only") or is_monitor_container(container):
         raise HTTPException(403, "The monitoring service containers cannot be controlled")
+    if container.get("source_id", "").startswith("agent-"):
+        agent_id = container["source_id"][len("agent-"):]
+        try:
+            command = file_store.create_agent_command(agent_id, container["id"], body.action)
+        except TimeoutError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(404, str(exc)) from exc
+        await _wait_for_agent_command(command["id"], agent_id)
+        return {"ok": True}
     try:
         await docker_action(DOCKER_API_URL, container["id"], body.action)
     except Exception as exc:
@@ -461,9 +763,9 @@ async def test_alert():
 @app.get("/api/settings")
 async def settings():
     return {
-        "agent_token": "",
         "self_container": "Local Docker Engine",
         "mode": "file-backed",
+        "agent_enabled": True,
     }
 
 

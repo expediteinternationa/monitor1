@@ -55,5 +55,60 @@ container, and update the browser URL and firewall rule as needed.
 
 The GCP inventory refreshes every 60 seconds, so newly created or deleted VMs
 are reflected automatically. GCP reports instance state, machine type, zone,
-and network IPs. CPU and memory telemetry for other VMs requires a monitoring
-agent on those VMs.
+and network IPs. CPU and memory telemetry and Docker controls require a
+registered agent on each Docker VM.
+
+## Register production and future VM agents
+
+The dashboard's Setup page creates a different random token for each VM. Copy
+the token once, set the dashboard URL reachable from that VM, and use the
+generated command on the VM. The agent reports host/container CPU, memory,
+state, and ports every 15 seconds. It receives only the supported `start`,
+`stop`, `restart`, and `logs` actions from the dashboard. Stop and restart
+require an additional confirmation in the UI.
+
+The agent needs access to `/var/run/docker.sock`; Docker socket access is
+effectively root-equivalent on that VM. Keep the agent script and token
+root-readable only, restrict dashboard ingress, and revoke an agent in Setup
+if its token is exposed. Container logs can contain application secrets, so
+only grant dashboard access to trusted operators. The agent does not need
+inbound SSH, and it does not install or modify your website containers.
+
+For the current self-signed dashboard certificate, copy
+`/etc/nginx/ssl/dashboard.crt` from the dashboard container to each agent VM
+through a trusted channel, then set the CA certificate path in Setup. Do not
+disable TLS verification. A trusted certificate on a DNS hostname is the
+simpler option if one is available.
+
+Allow the production VM to reach the dashboard on HTTPS using its internal
+network path. Add a firewall rule scoped to the production VM's service account
+or network tag and TCP 443 on the dashboard VM; do not broaden ingress to the
+whole internet. The dashboard host's certificate must include the hostname or
+IP used by agents.
+
+Register and install an agent separately on every existing VM. GCP inventory
+will automatically show future VMs, but telemetry and Docker controls appear
+only after each VM has its own token and agent. To automate this for newly
+created VMs, integrate per-VM token enrollment into your trusted provisioning
+workflow; do not copy one VM's token into a shared instance template.
+
+The generated command runs the agent in the foreground. For continuous
+monitoring, save the downloaded script as a root-owned file with mode `0600`
+and run it under a systemd service with automatic restart. Keep the token
+embedded in that protected file; do not place it in a shared startup script or
+source repository.
+
+## Website monitoring
+
+Add public website URLs in Setup to check HTTP status and response time once
+per minute. Checks use HTTPS certificate verification, do not follow redirects,
+and reject private/reserved IPs and nonstandard ports.
+
+For live visitors and pages, add the tracking snippet from Setup to each
+website. URL availability checks do not reveal page content or visitor activity;
+the snippet reports page paths and active sessions. Pages that do not include
+the snippet will not appear in visitor analytics.
+
+Before enabling production container controls, rotate the dashboard password:
+a previous version of `.env` was committed to Git. Keep the replacement only
+in the VM's private `.env` file.

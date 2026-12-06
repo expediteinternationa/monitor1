@@ -13,6 +13,10 @@ export function ContainerControls({ container, onAction }) {
   const [error, setError] = useState("");
 
   async function run(action) {
+    if (container.source_id?.startsWith("agent-") && ["stop", "restart"].includes(action)) {
+      const verb = action === "stop" ? "stop" : "restart";
+      if (!window.confirm(`${verb[0].toUpperCase()}${verb.slice(1)} production container "${container.name}" on ${container.source_name}? This can interrupt service.`)) return;
+    }
     setBusy(action);
     setError("");
     try {
@@ -26,7 +30,8 @@ export function ContainerControls({ container, onAction }) {
   }
 
   const running = container.state === "running";
-  const managed = container.source_id !== "self" && !container.read_only;
+  const managed = container.source_id !== "self" && !container.read_only &&
+    (!container.source_id?.startsWith("agent-") || container.source_online);
   return <div>
     <div className="flex items-center gap-1">
       {controls.map(({ action, label, Icon }) => {
