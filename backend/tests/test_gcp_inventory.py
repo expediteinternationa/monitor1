@@ -116,28 +116,42 @@ def test_surfaces_compute_api_permission_errors():
 
 
 def test_lists_gcp_firewall_rules():
+    requests = []
+
     def handle(request):
+        requests.append(request)
         if request.url.path.endswith("/service-accounts/default/token"):
             return httpx.Response(200, json={"access_token": "test-token"})
-        if request.url.path.endswith("/aggregated/firewalls"):
+        if request.url.path.endswith("/global/firewalls"):
+            if request.url.params.get("pageToken") == "next":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "456",
+                                "name": "deny-test",
+                                "direction": "INGRESS",
+                                "priority": 200,
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
-                    "items": {
-                        "global": {
-                            "firewalls": [
-                                {
-                                    "id": "123",
-                                    "name": "allow-monitor",
-                                    "direction": "INGRESS",
-                                    "priority": 100,
-                                    "network": "https://compute.googleapis.com/compute/v1/projects/test/global/networks/default",
-                                    "sourceRanges": ["203.0.113.10/32"],
-                                    "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}],
-                                }
-                            ]
+                    "items": [
+                        {
+                            "id": "123",
+                            "name": "allow-monitor",
+                            "direction": "INGRESS",
+                            "priority": 100,
+                            "network": "https://compute.googleapis.com/compute/v1/projects/test/global/networks/default",
+                            "sourceRanges": ["203.0.113.10/32"],
+                            "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}],
                         }
-                    }
+                    ],
+                    "nextPageToken": "next",
                 },
             )
         raise AssertionError(f"Unexpected request: {request.url}")
@@ -149,5 +163,8 @@ def test_lists_gcp_firewall_rules():
     result = asyncio.run(run())
 
     assert result["project"] == "test-project"
-    assert result["rules"][0]["name"] == "allow-monitor"
+    assert [rule["name"] for rule in result["rules"]] == ["allow-monitor", "deny-test"]
     assert result["rules"][0]["source_ranges"] == ["203.0.113.10/32"]
+    firewall_requests = [request for request in requests if request.url.path.endswith("/global/firewalls")]
+    assert len(firewall_requests) == 2
+    assert all(request.headers["Authorization"] == "Bearer test-token" for request in firewall_requests)

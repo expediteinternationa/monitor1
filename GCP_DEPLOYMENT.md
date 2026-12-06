@@ -17,9 +17,10 @@ container rebuilds.
    `DASHBOARD_TLS_ALT_NAME` set to its internal IP (`10.128.0.2`) unless either
    IP changes or a DNS name is configured.
 5. Enable the Compute Engine API in the GCP project. Attach a service account to
-   the non-production VM with the `compute.instances.list` permission and the
-   `cloud-platform` OAuth scope. The inventory reader uses the VM metadata
-   service account; do not create or upload a service-account key. Leave
+   the non-production VM with the `compute.instances.list` and
+   `compute.firewalls.list` permissions and the `cloud-platform` OAuth scope.
+   The inventory reader uses the VM metadata service account; do not create or
+   upload a service-account key. Leave
    `GCP_PROJECT_ID` empty to discover the project from VM metadata, or set it
    explicitly in `.env`.
 6. Start the dashboard:

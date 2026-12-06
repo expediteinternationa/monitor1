@@ -178,7 +178,7 @@ async def _list_gcp_firewalls(
     if not isinstance(access_token, str) or not access_token:
         raise GcpInventoryError("GCP metadata returned no service-account access token.")
 
-    url = f"{COMPUTE_API_URL}/projects/{quote(project_id, safe='')}/aggregated/firewalls"
+    url = f"{COMPUTE_API_URL}/projects/{quote(project_id, safe='')}/global/firewalls"
     page_token = None
     rules = []
     headers = {"Authorization": f"Bearer {access_token}"}
@@ -193,20 +193,19 @@ async def _list_gcp_firewalls(
             headers=headers,
             params=params,
         )
-        for scoped in (result.get("items") or {}).values():
-            for firewall in scoped.get("firewalls") or []:
-                rules.append({
-                    "id": str(firewall.get("id") or firewall.get("name")),
-                    "name": firewall.get("name", "Unknown rule"),
-                    "direction": firewall.get("direction", "INGRESS"),
-                    "disabled": bool(firewall.get("disabled", False)),
-                    "priority": firewall.get("priority", 1000),
-                    "network": str(firewall.get("network", "")).rsplit("/", 1)[-1],
-                    "source_ranges": firewall.get("sourceRanges") or [],
-                    "target_tags": firewall.get("targetTags") or [],
-                    "allowed": firewall.get("allowed") or [],
-                    "denied": firewall.get("denied") or [],
-                })
+        for firewall in result.get("items") or []:
+            rules.append({
+                "id": str(firewall.get("id") or firewall.get("name")),
+                "name": firewall.get("name", "Unknown rule"),
+                "direction": firewall.get("direction", "INGRESS"),
+                "disabled": bool(firewall.get("disabled", False)),
+                "priority": firewall.get("priority", 1000),
+                "network": str(firewall.get("network", "")).rsplit("/", 1)[-1],
+                "source_ranges": firewall.get("sourceRanges") or [],
+                "target_tags": firewall.get("targetTags") or [],
+                "allowed": firewall.get("allowed") or [],
+                "denied": firewall.get("denied") or [],
+            })
         page_token = result.get("nextPageToken")
         if not page_token:
             break
