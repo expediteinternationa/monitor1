@@ -106,12 +106,35 @@ async def check_public_url(value: str) -> dict:
                     header = await asyncio.wait_for(reader.readline(), timeout=5)
                     if not header or header in {b"\r\n", b"\n"}:
                         break
+                tls_result = None
+                if tls:
+                    ssl_object = (
+                        writer.get_extra_info("ssl_object")
+                        if hasattr(writer, "get_extra_info")
+                        else None
+                    )
+                    if ssl_object is not None:
+                        cert = ssl_object.getpeercert()
+                        if cert:
+                            expires = ssl.cert_time_to_seconds(cert["notAfter"])
+                            expires_at = datetime.fromtimestamp(expires, timezone.utc)
+                            issuer = dict(item for rdn in cert.get("issuer", ()) for item in rdn)
+                            subject = dict(item for rdn in cert.get("subject", ()) for item in rdn)
+                            now_dt = datetime.now(timezone.utc)
+                            tls_result = {
+                                "valid": expires_at > now_dt,
+                                "issuer": issuer.get("O") or issuer.get("CN") or "Unknown",
+                                "subject": subject.get("CN") or host,
+                                "expires_at": expires_at.isoformat(),
+                                "days_remaining": max(0, (expires_at - now_dt).days),
+                            }
                 return {
                     "checked_at": now,
                     "up": 200 <= status_code < 400,
                     "status_code": status_code,
                     "latency_ms": round((time.monotonic() - started) * 1000, 1),
                     "error": None,
+                    "tls": tls_result,
                 }
             except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
                 errors.append(str(exc) or exc.__class__.__name__)

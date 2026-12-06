@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from gcp_inventory import GcpInventoryError, list_gcp_instances
+from gcp_inventory import GcpInventoryError, list_gcp_firewalls, list_gcp_instances
 
 
 def test_lists_instances_from_all_aggregated_pages():
@@ -113,3 +113,41 @@ def test_surfaces_compute_api_permission_errors():
 
     with pytest.raises(GcpInventoryError, match="compute.instances.list"):
         asyncio.run(run())
+
+
+def test_lists_gcp_firewall_rules():
+    def handle(request):
+        if request.url.path.endswith("/service-accounts/default/token"):
+            return httpx.Response(200, json={"access_token": "test-token"})
+        if request.url.path.endswith("/aggregated/firewalls"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": {
+                        "global": {
+                            "firewalls": [
+                                {
+                                    "id": "123",
+                                    "name": "allow-monitor",
+                                    "direction": "INGRESS",
+                                    "priority": 100,
+                                    "network": "https://compute.googleapis.com/compute/v1/projects/test/global/networks/default",
+                                    "sourceRanges": ["203.0.113.10/32"],
+                                    "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}],
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await list_gcp_firewalls("test-project", client=client)
+
+    result = asyncio.run(run())
+
+    assert result["project"] == "test-project"
+    assert result["rules"][0]["name"] == "allow-monitor"
+    assert result["rules"][0]["source_ranges"] == ["203.0.113.10/32"]

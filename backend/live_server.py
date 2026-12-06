@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
 from file_store import file_store, parse_time
-from gcp_inventory import GcpInventoryError, list_gcp_instances
+from gcp_inventory import GcpInventoryError, list_gcp_firewalls, list_gcp_instances
 from site_checks import _public_addresses, check_public_url, parse_public_url
 
 logging.basicConfig(level=logging.INFO)
@@ -222,6 +222,7 @@ app = FastAPI(title="Expedite International live API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origin_regex=r"https?://.*",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -374,6 +375,22 @@ async def gcp_instances():
             "available": False,
             "project": project_id,
             "instances": [],
+            "error": str(exc),
+        }
+    return {"available": True, **inventory, "error": None}
+
+
+@app.get("/api/gcp/firewalls")
+async def gcp_firewalls():
+    project_id = os.environ.get("GCP_PROJECT_ID") or None
+    try:
+        inventory = await list_gcp_firewalls(project_id)
+    except GcpInventoryError as exc:
+        logger.warning("GCP firewall inventory unavailable: %s", exc)
+        return {
+            "available": False,
+            "project": project_id,
+            "rules": [],
             "error": str(exc),
         }
     return {"available": True, **inventory, "error": None}

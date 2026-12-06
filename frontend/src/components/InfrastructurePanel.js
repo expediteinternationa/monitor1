@@ -103,14 +103,19 @@ function GcpVmCard({ instance, telemetry }) {
 export function InfrastructurePanel({ sources, overview, containers, onNavigate }) {
   const [sessions] = usePoll("/traffic/sessions", 5000);
   const [gcpInventory] = usePoll("/gcp/instances", 60_000);
+  const [gcpFirewalls] = usePoll("/gcp/firewalls", 60_000);
   const [websiteChecks] = usePoll("/sites", 60_000);
   const rows = Array.isArray(sources) ? sources : [];
   const dockerRows = Array.isArray(containers) ? containers : [];
   const containersLoaded = Array.isArray(containers);
   const gcpInstances = Array.isArray(gcpInventory?.instances) ? gcpInventory.instances : [];
   const gcpInventoryAvailable = gcpInventory?.available === true;
+  const gcpFirewallAvailable = gcpFirewalls?.available === true;
+  const gcpFirewallRules = Array.isArray(gcpFirewalls?.rules) ? gcpFirewalls.rules : [];
   const sessionRows = Array.isArray(sessions) ? sessions : [];
   const monitoredSites = Array.isArray(websiteChecks) ? websiteChecks : [];
+  const tlsChecks = monitoredSites.filter((site) => site.check?.tls);
+  const tlsValid = tlsChecks.filter((site) => site.check.tls.valid).length;
   const online = rows.filter((source) => source.online).length;
   const runningVms = gcpInstances.filter((instance) => instance.status === "RUNNING").length;
   const running = dockerRows.filter((container) => container.state === "running").length;
@@ -222,7 +227,7 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
       </section>
 
       <section className="space-y-3">
-        <div><h2 className="font-display text-xl font-semibold text-stone-900">Websites, certificates, and firewall</h2><p className="mt-1 text-xs text-stone-500">Website checks and page analytics are available; TLS-expiry and firewall inventory need separate integrations.</p></div>
+        <div><h2 className="font-display text-xl font-semibold text-stone-900">Websites, certificates, and firewall</h2><p className="mt-1 text-xs text-stone-500">Website, TLS, GCP firewall, and page analytics status from live integrations.</p></div>
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {monitoredSites.map((site) => <article key={site.id} className="panel p-4" data-testid={`infra-website-check-${site.id}`}>
             <div className="flex items-start justify-between gap-3">
@@ -230,11 +235,16 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
               <StateBadge tone={site.check?.up ? "good" : site.check ? "waiting" : "neutral"}>{site.check ? (site.check.up ? "UP" : "DOWN") : "Checking"}</StateBadge>
             </div>
             <p className="mt-3 text-xs text-stone-600">{site.check?.status_code ? `HTTP ${site.check.status_code}` : site.check?.error || "Waiting for first check"}{site.check?.latency_ms != null ? ` · ${site.check.latency_ms} ms` : ""}</p>
+            {site.check?.tls && <p className="mt-2 text-[10px] text-stone-500">TLS: {site.check.tls.valid ? "Valid" : "Expired"} · {site.check.tls.issuer} · {site.check.tls.days_remaining} days remaining</p>}
             <p className="mt-1 text-[10px] text-stone-500">Last check: {site.check?.checked_at ? fmtDuration(site.check.checked_at) + " ago" : "Not checked yet"}</p>
           </article>)}
           {!monitoredSites.length && <RequirementCard icon={Activity} title="Website availability" description="Monitor public HTTP(S) page response and status once per minute." needs="Add public page URLs in Setup. Private URLs and nonstandard ports are rejected." testId="infra-websites-unconfigured" />}
-          <RequirementCard icon={LockKeyhole} title="TLS certificates" description="Certificate validity, issuer, expiry date, and days remaining." needs="TLS expiry reporting is not enabled yet; no expiry values are fabricated." testId="infra-certificates-unconfigured" />
-          <RequirementCard icon={Shield} title="Firewall posture" description="Linux firewall status plus GCP VPC firewall rules." needs="GCP firewall rules require a separate read-only IAM integration." testId="infra-firewall-unconfigured" />
+          {tlsChecks.length ? <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid="infra-certificates-status">
+            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><LockKeyhole size={17} /></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">TLS certificates</h3><StateBadge tone={tlsValid === tlsChecks.length ? "good" : "waiting"}>{tlsValid}/{tlsChecks.length} valid</StateBadge></div><p className="mt-2 text-xs leading-5 text-stone-600">Certificate issuer, subject, expiry date, and remaining validity are read from HTTPS website checks.</p></div></div>
+          </article> : <RequirementCard icon={LockKeyhole} title="TLS certificates" description="Certificate validity, issuer, expiry date, and days remaining." needs="Add an HTTPS website check to report certificate data." testId="infra-certificates-unconfigured" />}
+          {gcpFirewallAvailable ? <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid="infra-firewall-status">
+            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><Shield size={17} /></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">GCP firewall posture</h3><StateBadge tone="good">{gcpFirewallRules.filter((rule) => !rule.disabled).length} active rules</StateBadge></div><div className="mt-2 space-y-1 text-[10px] leading-5 text-stone-600">{gcpFirewallRules.filter((rule) => rule.direction === "INGRESS" && !rule.disabled).slice(0, 4).map((rule) => <p key={rule.id} className="truncate">{rule.priority} · {rule.name} · {rule.source_ranges.join(", ") || "No source range"}</p>)}</div></div></div>
+          </article> : <RequirementCard icon={Shield} title="Firewall posture" description="GCP VPC firewall rules from the Compute Engine API." needs={gcpFirewalls?.error || "Waiting for GCP firewall inventory."} testId="infra-firewall-unconfigured" />}
         </div>
       </section>
 
