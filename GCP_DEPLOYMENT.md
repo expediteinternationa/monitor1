@@ -98,6 +98,15 @@ and run it under a systemd service with automatic restart. Keep the token
 embedded in that protected file; do not place it in a shared startup script or
 source repository.
 
+If agent logs show HTTP 401, inspect the full response detail. `Invalid or
+revoked agent token` means the dashboard's persisted agent registry does not
+recognize the token; restore the dashboard's `/data/agents.json` from backup or
+register the VM again and install its new command. A `WWW-Authenticate: Basic`
+response means the request is reaching a route or proxy that still requires
+dashboard login; the `/api/agent/` Nginx location must have `auth_basic off`.
+The agent accepts `DM_API_URL` as either the dashboard origin or that origin
+with a trailing `/api` path.
+
 ## Website monitoring
 
 Add public website URLs in Setup to check HTTP status and response time once

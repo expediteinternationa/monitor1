@@ -1,6 +1,10 @@
 import os
 import tempfile
+import io
+import urllib.error
 from pathlib import Path
+
+import pytest
 
 _test_proc = tempfile.TemporaryDirectory()
 Path(_test_proc.name, "stat").write_text("cpu 0 0 0 0\n")
@@ -56,3 +60,35 @@ def test_port_health_reports_listener_and_established_clients(tmp_path, monkeypa
     assert checks[1]["status"] == "down"
     assert checks[1]["connections"] == 0
     assert agent_script.port_health(None, [{"private": 8080, "public": 80}], "unknown")[0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://monitor.example.com", "https://monitor.example.com"),
+        ("https://monitor.example.com/", "https://monitor.example.com"),
+        ("https://monitor.example.com/api/", "https://monitor.example.com"),
+    ],
+)
+def test_normalize_api_url(value, expected):
+    assert agent_script.normalize_api_url(value) == expected
+
+
+def test_agent_api_error_includes_authentication_detail(monkeypatch):
+    headers = {"WWW-Authenticate": 'Basic realm="dashboard"'}
+
+    def reject_request(_request, timeout):
+        assert timeout == 20
+        raise urllib.error.HTTPError(
+            "https://monitor.example.com/api/agent/report",
+            401,
+            "Unauthorized",
+            headers,
+            io.BytesIO(b'{"detail":"Invalid or revoked agent token"}'),
+        )
+
+    monkeypatch.setattr(agent_script, "API_URL", "https://monitor.example.com")
+    monkeypatch.setattr(agent_script, "API_OPENER", type("Opener", (), {"open": staticmethod(reject_request)})())
+
+    with pytest.raises(RuntimeError, match='Basic realm="dashboard".*Invalid or revoked agent token'):
+        agent_script.api("GET", "/agent/commands")

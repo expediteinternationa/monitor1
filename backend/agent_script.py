@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 # Docker Monitor agent: reports container + host stats every INTERVAL seconds. Stdlib only.
-import http.client, json, os, re, socket, socket as _s, ssl, threading, time, urllib.request
+import http.client, json, os, re, socket, socket as _s, ssl, threading, time, urllib.error, urllib.request
 
-API_URL = os.environ.get("DM_API_URL", "__API_URL__")
+
+def normalize_api_url(value):
+    value = value.strip().rstrip("/")
+    if value.lower().endswith("/api"):
+        value = value[:-4].rstrip("/")
+    return value
+
+
+API_URL = normalize_api_url(os.environ.get("DM_API_URL", "__API_URL__"))
 TOKEN = os.environ.get("DM_TOKEN", "__TOKEN__")
 NAME = os.environ.get("DM_NAME", socket.gethostname())
 INTERVAL = int(os.environ.get("DM_INTERVAL", "15"))
@@ -54,7 +62,18 @@ def api(method, path, body=None):
     req = urllib.request.Request(f"{API_URL}/api{path}", data=json.dumps(body).encode() if body is not None else None,
                                  method=method, headers={"Content-Type": "application/json", "X-Agent-Token": TOKEN,
                                           "User-Agent": "Mozilla/5.0 (compatible; expedite-international-agent/1.0)"})
-    return json.loads(API_OPENER.open(req, timeout=20).read() or b"null")
+    try:
+        response = API_OPENER.open(req, timeout=20)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace").strip()
+        challenge = error.headers.get("WWW-Authenticate") if error.headers else None
+        diagnostic = f"Dashboard API {path} returned HTTP {error.code}"
+        if challenge:
+            diagnostic += f" ({challenge})"
+        if detail:
+            diagnostic += f": {detail[:300]}"
+        raise RuntimeError(diagnostic) from error
+    return json.loads(response.read() or b"null")
 
 
 def run_command(cmd):
