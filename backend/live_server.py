@@ -232,7 +232,7 @@ async def evaluate_host_metric_alert(source_id: str, source_name: str, metric: s
             if row.get("key") == source_id
             and isinstance(row.get(metric), (int, float))
             and math.isfinite(row[metric])
-            and 0 <= row[metric] <= 100
+            and 0 <= row[metric] <= (100 if metric == "mem_pct" else 1000)
         ]
         samples.sort(key=lambda row: parse_time(row["ts"]))
         sustained_samples = []
