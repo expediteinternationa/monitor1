@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { BellRing, Check, Mail, Save, Send } from "lucide-react";
+import { BellRing, Check, Mail, Save, Send, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 
-const initial = { enabled: true, recipients: [], notify_stopped: true, notify_cpu: true, notify_memory: true, notify_source_offline: true, notify_vm_offline: true, notify_website_down: true, notify_tls_expiry: true, notify_recovery: true, cpu_threshold: 80, cpu_minutes: 5, memory_threshold: 85, memory_minutes: 5, source_offline_minutes: 1, website_down_checks: 2, tls_expiry_days: 30 };
+const initial = { enabled: false, recipients: [], notify_stopped: true, notify_cpu: true, notify_memory: true, notify_source_offline: true, notify_vm_offline: true, notify_website_down: true, notify_tls_expiry: true, notify_recovery: true, cpu_threshold: 80, cpu_minutes: 5, memory_threshold: 85, memory_minutes: 5, source_offline_minutes: 1, website_down_checks: 2, tls_expiry_days: 30 };
 
 export function AlertsPanel() {
   const [settings, setSettings] = useState(initial);
@@ -18,15 +18,38 @@ export function AlertsPanel() {
     setRecipients((config.data.recipients || []).join(", "));
     setAlerts(Array.isArray(history.data) ? history.data : []);
   }
-  useEffect(() => { load().catch((e) => setError(e.response?.data?.detail || "Unable to load alert settings.")); }, []);
+  useEffect(() => {
+    load().catch((e) => setError(e.response?.data?.detail || "Unable to load alert settings."));
+    const timer = window.setInterval(() => {
+      api.get("/alerts")
+        .then(({ data }) => setAlerts(Array.isArray(data) ? data : []))
+        .catch((e) => setError(e.response?.data?.detail || "Unable to refresh alert activity."));
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   function update(key, value) { setSettings((current) => ({ ...current, [key]: value })); }
   async function save(event) {
     event.preventDefault(); setBusy(true); setError(""); setMessage("");
     try {
-      const { data } = await api.put("/alerts/settings", { ...settings, recipients: recipients.split(",").map((value) => value.trim()).filter(Boolean) });
+      const { data } = await api.put("/alerts/settings", {
+        ...settings,
+        enabled: true,
+        recipients: recipients.split(",").map((value) => value.trim()).filter(Boolean),
+      });
       setSettings({ ...initial, ...data }); setRecipients((data.recipients || []).join(", ")); setMessage("Alert settings saved.");
     } catch (e) { setError(e.response?.data?.detail || "Unable to save alert settings."); }
+    finally { setBusy(false); }
+  }
+  async function removeSettings() {
+    if (!window.confirm("Delete alert settings and stop fleet email alerts? Recent alert activity will be kept.")) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const { data } = await api.delete("/alerts/settings");
+      setSettings({ ...initial, ...data });
+      setRecipients("");
+      setMessage("Alert settings deleted. Recent alert activity was kept.");
+    } catch (e) { setError(e.response?.data?.detail || "Unable to delete alert settings."); }
     finally { setBusy(false); }
   }
   async function test() {
@@ -44,8 +67,10 @@ export function AlertsPanel() {
   return <div className="grid gap-5 xl:grid-cols-[0.9fr_1.1fr]">
     <section className="panel p-5"><div className="mb-5 flex items-center gap-3"><div className="rounded-lg bg-amber-400/10 p-2 text-amber-300"><BellRing size={18} /></div><div><h2 className="font-display text-2xl font-semibold text-slate-100">Alert configuration</h2><p className="mt-1 text-xs text-slate-500">Email notifications for fleet events</p></div></div>
       <form onSubmit={save} className="space-y-3">
-        {toggle("enabled", "Enable email alerts")}
-        <label className="block text-xs text-slate-400">Recipient emails<input value={recipients} onChange={(e) => setRecipients(e.target.value)} placeholder="ops@example.com, admin@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" /></label>
+        <p role="status" className={`text-xs ${settings.enabled ? "text-emerald-300" : "text-amber-300"}`}>
+          {settings.enabled ? "Alerts are set and email notifications are active." : "Alerts are not set. Save settings to activate email notifications."}
+        </p>
+        <label className="block text-xs text-slate-400">Recipient emails<input value={recipients} onChange={(e) => setRecipients(e.target.value)} required placeholder="ops@example.com, admin@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" /></label>
         <div className="grid gap-2 sm:grid-cols-2">
           {toggle("notify_stopped", "Container stopped")}
           {toggle("notify_cpu", "High VM CPU")}
@@ -63,7 +88,11 @@ export function AlertsPanel() {
           <label className="text-xs text-slate-400">Website failed checks<input type="number" min="1" max="10" value={settings.website_down_checks} onChange={(e) => update("website_down_checks", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label>
           <label className="text-xs text-slate-400">TLS expiry warning (days)<input type="number" min="1" max="365" value={settings.tls_expiry_days} onChange={(e) => update("tls_expiry_days", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label>
         </div>
-        <div className="flex flex-wrap gap-2 pt-2"><button disabled={busy} className="flex items-center gap-2 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-50"><Save size={14} />Save settings</button><button type="button" onClick={test} disabled={busy || !settings.smtp_configured} title={settings.smtp_configured ? "Send a test email" : "SMTP is not configured"} className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-45"><Send size={14} />Send test</button></div>
+        <div className="flex flex-wrap gap-2 pt-2">
+          <button disabled={busy} className="flex items-center gap-2 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-50"><Save size={14} />{settings.enabled ? "Save settings" : "Set alerts"}</button>
+          <button type="button" onClick={test} disabled={busy || !settings.smtp_configured} title={settings.smtp_configured ? "Send a test email" : "SMTP is not configured"} className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-45"><Send size={14} />Send test</button>
+          {(settings.enabled || settings.recipients?.length > 0) && <button type="button" onClick={removeSettings} disabled={busy} className="flex items-center gap-2 rounded-lg border border-rose-500/30 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"><Trash2 size={14} />Delete settings</button>}
+        </div>
         {!settings.smtp_configured && <p className="flex items-center gap-2 text-xs text-amber-300"><Mail size={13} />SMTP credentials are not configured on the server.</p>}
         {message && <p role="status" className="flex items-center gap-1.5 text-xs text-emerald-300"><Check size={13} />{message}</p>}{error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
       </form>

@@ -221,9 +221,13 @@ For Gmail on port 587, use `smtp.gmail.com`, `SMTP_USE_SSL=false`, and
 or organization blocks SMTP access, Gmail may reject the connection or login.
 Without API settings, domains cannot be checked; without SMTP settings, expiry
 dates can be displayed but reminder emails cannot be delivered.
+In the Alerts page, saving recipient and threshold settings enables fleet email
+alerts. Delete settings stops fleet alerts and resets their configuration while
+keeping recent activity history. Recent alert activity shows whether each event
+email was sent or failed.
 The Send test action uses the recipient address currently typed in the Alerts
-form, even before alert settings are saved. The "Enable email alerts" switch
-controls event notifications and does not prevent an SMTP test.
+form, even before alert settings are saved; test messages are not listed as
+monitoring events.
 
 Before enabling production container controls, rotate the dashboard password:
 a previous version of `.env` was committed to Git. Keep the replacement only

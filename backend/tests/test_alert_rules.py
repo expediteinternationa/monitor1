@@ -1,6 +1,9 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from fastapi import HTTPException
+
 import live_server
 from file_store import FileStore
 
@@ -35,6 +38,31 @@ def _configure(tmp_path, monkeypatch):
     return store, sent
 
 
+def test_saving_alert_settings_enables_emails_and_delete_preserves_history(tmp_path, monkeypatch):
+    store = FileStore(tmp_path)
+    monkeypatch.setattr(live_server, "file_store", store)
+    monkeypatch.setattr(live_server, "_alert_settings", dict(live_server._default_alert_settings))
+    monkeypatch.setattr(live_server, "smtp_configured", lambda: True)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(live_server.update_alert_settings(live_server.AlertSettings()))
+    assert exc_info.value.status_code == 400
+
+    saved = asyncio.run(live_server.update_alert_settings(
+        live_server.AlertSettings(recipients=["ops@example.com"])
+    ))
+    assert saved["enabled"] is True
+    assert saved["recipients"] == ["ops@example.com"]
+
+    activity = {"id": "alert-1", "message": "Test alert", "emailed": True}
+    store.append_alert(activity)
+    deleted = asyncio.run(live_server.delete_alert_settings())
+
+    assert deleted["enabled"] is False
+    assert deleted["recipients"] == []
+    assert store.alerts() == [activity]
+
+
 def test_sustained_cpu_above_100_percent_sends_alert_and_recovery(tmp_path, monkeypatch):
     store, sent = _configure(tmp_path, monkeypatch)
     fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -55,6 +83,7 @@ def test_sustained_cpu_above_100_percent_sends_alert_and_recovery(tmp_path, monk
 
     asyncio.run(live_server.evaluate_host_metric_alert(source_id, "test-vm", "cpu", 160))
     assert [alert["type"] for alert in store.alerts()] == ["cpu"]
+    assert store.alerts()[0]["emailed"] is True
     assert len(sent) == 1
 
     asyncio.run(live_server.evaluate_host_metric_alert(source_id, "test-vm", "cpu", 140))

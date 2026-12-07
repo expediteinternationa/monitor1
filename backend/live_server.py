@@ -1624,7 +1624,18 @@ async def update_alert_settings(settings: AlertSettings):
         data["recipients"] = [validate_email(recipient) for recipient in data["recipients"] if recipient.strip()]
     except DomainMonitorError as exc:
         raise HTTPException(400, str(exc)) from exc
+    if not data["recipients"]:
+        raise HTTPException(400, "Add at least one recipient email before setting alerts")
+    data["enabled"] = True
     _alert_settings.update(data)
+    file_store.save_alert_settings(_alert_settings)
+    return {**_alert_settings, "smtp_configured": smtp_configured()}
+
+
+@app.delete("/api/alerts/settings")
+async def delete_alert_settings():
+    _alert_settings.clear()
+    _alert_settings.update(_default_alert_settings)
     file_store.save_alert_settings(_alert_settings)
     return {**_alert_settings, "smtp_configured": smtp_configured()}
 
