@@ -119,6 +119,18 @@ website. URL availability checks do not reveal page content or visitor activity;
 the snippet reports page paths and active sessions. Pages that do not include
 the snippet will not appear in visitor analytics.
 
+The tracking script loads from `/api/t.js` and sends events to `/api/track`.
+These two exact Nginx routes are public so visitors do not receive the
+dashboard's username/password prompt; the dashboard and all other API routes
+remain protected by Basic Auth. After deploying this Nginx change, rebuild with
+`docker compose up -d --build`. Do not disable authentication for all of
+`/api/` or the whole dashboard.
+
+For visitors' browsers to load the script reliably, use a public hostname with
+a trusted TLS certificate rather than the VM's raw IP and self-signed
+certificate. The current self-signed certificate can cause browser security
+errors even after the Basic Auth prompt is removed.
+
 ## Domain renewal reminders
 
 The Setup page can monitor registered website and email domains. Add the
