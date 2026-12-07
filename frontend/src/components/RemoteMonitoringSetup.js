@@ -274,7 +274,7 @@ export function RemoteMonitoringSetup() {
     </div>
     <div className="border-t border-[#232834] pt-5">
       <div className="flex items-center gap-2"><BellRing size={16} className="text-cyan-300" /><h3 className="font-display text-lg font-semibold text-slate-100">Domain renewal reminders</h3></div>
-      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor domain expiry, DNS records, nameservers, and linked subscription renewals using each registrar’s configured HTTPS JSON APIs. Domain expiry reminders go to the client email; linked product subscription alerts go to the recipients configured under Alerts when email alerts are enabled.</p>
+      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor domain expiry, DNS records, nameservers, and linked subscription renewals using each registrar’s configured HTTPS JSON APIs. Domain and linked subscription reminders go to the saved client email. Linked subscription reminders are sent daily at 11:00 Asia/Kolkata while inside the configured alert-days window, independently of the Alerts master switch.</p>
       {!settings.domain_expiry_api_configured && <p role="status" className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900">
         Registrar API is not configured. Set <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code> in the server <code>.env</code>, then restart the app. {settings.domain_expiry_api_error || "Each provider needs an HTTPS expiry API URL and JSON field mapping; DNS, nameserver, and subscription APIs are optional."}
       </p>}
@@ -335,7 +335,7 @@ export function RemoteMonitoringSetup() {
             <div className="mt-1 space-y-2">{domain.subscriptions.map((subscription) => <div key={subscription.id}>
               <p className="text-[10px] text-slate-300">{subscription.name} · expires {subscription.expiry_date} · {subscription.days_remaining == null ? "date unavailable" : subscription.days_remaining < 0 ? `expired ${Math.abs(subscription.days_remaining)} days ago` : `${subscription.days_remaining} days remaining`}</p>
               {subscription.notification_error && <p role="alert" className="mt-0.5 text-[10px] text-amber-300">Subscription alert not sent: {subscription.notification_error}</p>}
-              {subscription.last_notified_expiry === subscription.expiry_date && <p className="mt-0.5 text-[10px] text-emerald-300">Renewal alert sent for this expiry date</p>}
+              {subscription.last_notified_date && <p className="mt-0.5 text-[10px] text-emerald-300">Last renewal alert sent {subscription.last_notified_date}</p>}
             </div>)}</div>
           </div>}
         </article>;

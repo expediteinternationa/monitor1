@@ -423,47 +423,72 @@ def test_domain_store_preserves_subscription_notification_state_until_expiry_cha
     assert store.mark_domain_subscription_notified(domain["id"], "mail-plan", "2027-01-31")
     store.record_domain_resources(domain["id"], {"subscriptions": [first]})
     assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] == "2027-01-31"
+    notified_date = store.domains()[0]["subscriptions"][0]["last_notified_date"]
+    assert notified_date is not None
 
     changed = {**first, "expiry_date": "2028-01-31"}
     store.record_domain_resources(domain["id"], {"subscriptions": [changed]})
     assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] is None
+    assert store.domains()[0]["subscriptions"][0]["last_notified_date"] is None
 
 
-def test_subscription_renewal_alert_uses_global_recipients_once(tmp_path, monkeypatch):
+def test_subscription_renewal_alert_uses_client_email_daily_without_global_toggle(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
     domain = store.add_domain("example.com", "Registrar", "client@example.com", 15)
-    fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
+    clock = {"now": datetime(2026, 12, 7, 5, 30, tzinfo=timezone.utc)}
 
     class FixedDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return fixed_now if tz else fixed_now.replace(tzinfo=None)
+            current = clock["now"]
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
 
     monkeypatch.setattr(live_server, "datetime", FixedDateTime)
     monkeypatch.setattr(live_server, "file_store", store)
     monkeypatch.setattr(live_server, "_alert_settings", {
-        "enabled": True,
-        "recipients": ["ops@example.com", "admin@example.com"],
+        "enabled": False,
+        "recipients": [],
     })
     monkeypatch.setattr(live_server, "smtp_configured", lambda: True)
     sent = []
     monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
-    expiry = (fixed_now.date() + timedelta(days=10)).isoformat()
+    today = clock["now"].astimezone(live_server.SUBSCRIPTION_REMINDER_TIMEZONE).date()
+    expiry = (today + timedelta(days=10)).isoformat()
+    subscription = {
+        "id": "mail-plan",
+        "name": "Email plan",
+        "status": "ACTIVE",
+        "expiry_date": (today + timedelta(days=16)).isoformat(),
+    }
     store.record_domain_resources(domain["id"], {
-        "subscriptions": [{
-            "id": "mail-plan",
-            "name": "Email plan",
-            "status": "ACTIVE",
-            "expiry_date": expiry,
-        }],
+        "subscriptions": [subscription],
     })
     current = store.domains()[0]
 
     asyncio.run(live_server._check_domain_subscription_reminders(current))
+    assert sent == []
+
+    subscription["expiry_date"] = expiry
+    store.record_domain_resources(domain["id"], {"subscriptions": [subscription]})
     asyncio.run(live_server._check_domain_subscription_reminders(store.domains()[0]))
 
-    assert [message[0] for message in sent] == ["ops@example.com", "admin@example.com"]
+    assert [message[0] for message in sent] == ["client@example.com"]
     assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] == expiry
+    assert store.domains()[0]["subscriptions"][0]["last_notified_date"] == "2026-12-07"
+
+    clock["now"] += timedelta(days=1)
+    asyncio.run(live_server._check_domain_subscription_reminders(store.domains()[0]))
+    assert [message[0] for message in sent] == ["client@example.com", "client@example.com"]
+    assert store.domains()[0]["subscriptions"][0]["last_notified_date"] == "2026-12-08"
+
+
+def test_subscription_reminder_schedule_uses_11am_asia_kolkata():
+    ist = live_server.SUBSCRIPTION_REMINDER_TIMEZONE
+    before = datetime(2026, 12, 7, 10, 30, tzinfo=ist)
+    after = datetime(2026, 12, 7, 11, 0, 1, tzinfo=ist)
+
+    assert live_server.next_subscription_reminder_at(before) == datetime(2026, 12, 7, 11, 0, tzinfo=ist)
+    assert live_server.next_subscription_reminder_at(after) == datetime(2026, 12, 8, 11, 0, tzinfo=ist)
 
 
 def test_due_domain_reminder_is_sent_once_per_expiry_date(tmp_path, monkeypatch):

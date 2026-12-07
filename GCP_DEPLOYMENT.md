@@ -147,8 +147,10 @@ Domain expiry can come from a direct response or a list endpoint with
 Optional `dns` and `nameservers` endpoints map DNS records and nameserver lists.
 An optional `subscriptions` endpoint maps linked product renewals; matching
 labels may be the domain itself or an email address at that domain. Subscription
-reminders use the domain's configured lead time and the global alert recipients;
-enable email alerts in the Alerts tab to send them.
+reminders go to the client email saved on the domain entry, independently of the
+global Alerts switch. Once a linked subscription enters that domain's reminder
+window, a reminder is sent once per day at 11:00 Asia/Kolkata, through its
+expiry date. SMTP must still be configured and reachable.
 
 The GoDaddy API response shown for the account can be configured like this:
 
@@ -210,6 +212,10 @@ Configure outbound email with `SMTP_HOST`, `SMTP_PORT`, and
 `SMTP_STARTTLS=true` for STARTTLS, or `SMTP_USE_SSL=true` and
 `SMTP_STARTTLS=false` for implicit TLS on port 465. Keep all API and SMTP
 credentials only in the VM's private `.env`; do not commit them.
+For Gmail on port 587, use `smtp.gmail.com`, `SMTP_USE_SSL=false`, and
+`SMTP_STARTTLS=true`. Set `SMTP_PASSWORD` to a Google App Password (requires
+2-Step Verification), not the normal Google account password. If the account
+or organization blocks SMTP access, Gmail may reject the connection or login.
 Without API settings, domains cannot be checked; without SMTP settings, expiry
 dates can be displayed but reminder emails cannot be delivered.
 The Send test action uses the recipient address currently typed in the Alerts

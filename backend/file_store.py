@@ -787,9 +787,11 @@ class FileStore:
                     current = dict(row)
                     if old.get("expiry_date") == current.get("expiry_date"):
                         current["last_notified_expiry"] = old.get("last_notified_expiry")
+                        current["last_notified_date"] = old.get("last_notified_date")
                         current["notification_error"] = old.get("notification_error")
                     else:
                         current["last_notified_expiry"] = None
+                        current["last_notified_date"] = None
                         current["notification_error"] = None
                     subscriptions.append(current)
                 item["subscriptions"] = subscriptions
@@ -824,6 +826,7 @@ class FileStore:
         domain_id: str,
         subscription_id: str,
         expiry_date: str,
+        notified_date: str | None = None,
     ) -> bool:
         with self._lock:
             domains = self._read_json(self.domains_path, {})
@@ -835,6 +838,9 @@ class FileStore:
             for subscription in item.get("subscriptions", []):
                 if subscription.get("id") == subscription_id and subscription.get("expiry_date") == expiry_date:
                     subscription["last_notified_expiry"] = expiry_date
+                    subscription["last_notified_date"] = (
+                        notified_date or datetime.now(timezone.utc).date().isoformat()
+                    )
                     subscription["notification_error"] = None
                     domains[domain_id] = item
                     self._write_json(self.domains_path, domains)
