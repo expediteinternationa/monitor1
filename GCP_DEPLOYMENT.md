@@ -119,6 +119,49 @@ website. URL availability checks do not reveal page content or visitor activity;
 the snippet reports page paths and active sessions. Pages that do not include
 the snippet will not appear in visitor analytics.
 
+## Domain renewal reminders
+
+The Setup page can monitor registered website and email domains. Add the
+registered apex domain, registrar name, client's email address, and reminder
+lead time (15 days by default). Expiry lookups run daily; each expiry date
+generates at most one reminder email per configured recipient.
+
+Registrar APIs are configured per provider in `DOMAIN_EXPIRY_PROVIDERS_JSON`.
+When adding a domain in Setup, enter the matching provider name in the Registrar
+field (case and punctuation are ignored). Each profile must contain an HTTPS
+`url_template` with `{domain}`, a dotted JSON `date_path` returning an
+ISO-formatted expiry date, and optional `auth_header`/`auth_value` fields.
+The application selects the profile using the saved registrar for that domain.
+
+For example, the following one-line value configures both GoDaddy and
+Cloudflare:
+
+```dotenv
+DOMAIN_EXPIRY_PROVIDERS_JSON='{"GoDaddy":{"url_template":"https://api.godaddy.com/v1/domains/{domain}","date_path":"expires","auth_header":"Authorization","auth_value":"sso-key YOUR_GODADDY_KEY:YOUR_GODADDY_SECRET"},"Cloudflare":{"url_template":"https://api.cloudflare.com/client/v4/accounts/YOUR_CLOUDFLARE_ACCOUNT_ID/registrar/registrations/{domain}","date_path":"result.expires_at","auth_header":"Authorization","auth_value":"Bearer YOUR_CLOUDFLARE_API_TOKEN"}}'
+```
+
+Cloudflare's account ID is part of its registration endpoint, and the expiry
+field is `result.expires_at`. Use its current registration API rather than the
+deprecated Registrar domains-list endpoint. Other providers can be added as
+profile keys if their API uses HTTPS GET, a domain URL placeholder, a JSON
+expiry field, and a single optional authentication header. APIs requiring a
+different request/signing format need a provider adapter.
+
+Keep all API keys and tokens only in the VM's private `.env`; do not commit
+them. Legacy `DOMAIN_EXPIRY_API_*` variables remain supported as a single shared
+provider configuration for existing deployments. For environment-only changes,
+run `docker compose up -d`; rebuild after deploying code changes.
+
+Configure outbound email with `SMTP_HOST`, `SMTP_PORT`, and
+`SMTP_PASSWORD`; use `SMTP_USER` for the login and `SMTP_FROM` for the sender
+(the login address is used as the sender if `SMTP_FROM` is empty). The
+`SMTP_USERNAME` and `SMTP_FROM_ADDRESS` aliases are also accepted. Use
+`SMTP_STARTTLS=true` for STARTTLS, or `SMTP_USE_SSL=true` and
+`SMTP_STARTTLS=false` for implicit TLS on port 465. Keep all API and SMTP
+credentials only in the VM's private `.env`; do not commit them.
+Without API settings, domains cannot be checked; without SMTP settings, expiry
+dates can be displayed but reminder emails cannot be delivered.
+
 Before enabling production container controls, rotate the dashboard password:
 a previous version of `.env` was committed to Git. Keep the replacement only
 in the VM's private `.env` file.

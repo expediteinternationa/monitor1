@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Plus, Shield, Trash2 } from "lucide-react";
+import { BellRing, Mail, Plus, Save, Shield, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 
 function CodeBlock({ value, testId }) {
@@ -32,9 +32,16 @@ function formatCheck(check) {
 export function RemoteMonitoringSetup() {
   const [agents, setAgents] = useState([]);
   const [sites, setSites] = useState([]);
+  const [domains, setDomains] = useState([]);
+  const [settings, setSettings] = useState({});
   const [agentName, setAgentName] = useState("");
   const [siteName, setSiteName] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
+  const [domainName, setDomainName] = useState("");
+  const [registrarName, setRegistrarName] = useState("");
+  const [domainRecipient, setDomainRecipient] = useState("");
+  const [remindDaysBefore, setRemindDaysBefore] = useState(15);
+  const [domainEdits, setDomainEdits] = useState({});
   const [dashboardUrl, setDashboardUrl] = useState(window.location.origin);
   const [caPath, setCaPath] = useState("");
   const [newAgent, setNewAgent] = useState(null);
@@ -44,9 +51,16 @@ export function RemoteMonitoringSetup() {
 
   const refresh = useCallback(async () => {
     try {
-      const [agentResult, siteResult] = await Promise.all([api.get("/agents"), api.get("/sites")]);
+      const [agentResult, siteResult, domainResult, settingsResult] = await Promise.all([
+        api.get("/agents"),
+        api.get("/sites"),
+        api.get("/domains"),
+        api.get("/settings"),
+      ]);
       setAgents(Array.isArray(agentResult.data) ? agentResult.data : []);
       setSites(Array.isArray(siteResult.data) ? siteResult.data : []);
+      setDomains(Array.isArray(domainResult.data) ? domainResult.data : []);
+      setSettings(settingsResult.data || {});
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Unable to load remote monitoring configuration.");
     }
@@ -144,6 +158,73 @@ export function RemoteMonitoringSetup() {
     }
   }
 
+  async function addDomain(event) {
+    event.preventDefault();
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await api.post("/domains", {
+        domain: domainName.trim(),
+        registrar: registrarName.trim(),
+        recipient_email: domainRecipient.trim(),
+        remind_days_before: Number(remindDaysBefore),
+      });
+      setDomainName(""); setRegistrarName(""); setDomainRecipient(""); setRemindDaysBefore(15);
+      setMessage("Domain saved. Expiry lookup runs daily.");
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.response?.data?.detail || "Unable to add domain.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveDomain(domain) {
+    const edits = domainEdits[domain.id] || {};
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await api.put(`/domains/${encodeURIComponent(domain.id)}`, {
+        recipient_email: edits.recipient_email ?? domain.recipient_email,
+        remind_days_before: Number(edits.remind_days_before ?? domain.remind_days_before),
+      });
+      setDomainEdits((current) => {
+        const next = { ...current };
+        delete next[domain.id];
+        return next;
+      });
+      setMessage(`Renewal reminder settings updated for ${domain.domain}.`);
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.response?.data?.detail || "Unable to update domain reminder.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeDomain(domain) {
+    if (!window.confirm(`Stop renewal monitoring for ${domain.domain}?`)) return;
+    setBusy(true); setError("");
+    try {
+      await api.delete(`/domains/${encodeURIComponent(domain.id)}`);
+      setMessage(`Stopped monitoring ${domain.domain}.`);
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.response?.data?.detail || "Unable to remove domain.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function updateDomainEdit(domain, key, value) {
+    setDomainEdits((current) => ({
+      ...current,
+      [domain.id]: {
+        recipient_email: current[domain.id]?.recipient_email ?? domain.recipient_email,
+        remind_days_before: current[domain.id]?.remind_days_before ?? domain.remind_days_before,
+        [key]: value,
+      },
+    }));
+  }
+
   return <section className="panel space-y-5 p-5">
     <div>
       <h2 className="font-display text-xl font-semibold text-slate-100">Production monitoring and control</h2>
@@ -190,6 +271,55 @@ export function RemoteMonitoringSetup() {
         <div className="min-w-0"><p className="truncate text-sm text-slate-200">{site.name}</p><p className="truncate font-mono text-[10px] text-slate-500">{site.url}</p><p className={`mt-1 text-[10px] ${site.check?.up ? "text-emerald-300" : site.check ? "text-rose-300" : "text-amber-300"}`}>{formatCheck(site.check)}</p></div>
         <button type="button" onClick={() => removeSite(site)} disabled={busy} aria-label={`Remove ${site.name} website check`} className="rounded-md p-2 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"><Trash2 size={14} /></button>
       </div>)}</div>}
+    </div>
+    <div className="border-t border-[#232834] pt-5">
+      <div className="flex items-center gap-2"><BellRing size={16} className="text-cyan-300" /><h3 className="font-display text-lg font-semibold text-slate-100">Domain renewal reminders</h3></div>
+      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor registered website or mail domains. Expiry dates are read daily from the registrar’s configured JSON API. Each reminder goes to that domain’s client email; the default lead time is 15 days.</p>
+      {!settings.domain_expiry_api_configured && <p role="status" className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900">
+        Registrar API is not configured. Set <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code> in the server <code>.env</code>, then restart the app. {settings.domain_expiry_api_error || "Each provider needs an HTTPS URL template, expiry JSON path, and optional authentication."}
+      </p>}
+      {!settings.smtp_configured && <p role="status" className="mt-2 flex items-center gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900"><Mail size={14} />SMTP is not configured. Expiry dates can be checked, but reminder emails will not send until SMTP is configured in the server environment.</p>}
+      {settings.domain_expiry_api_registrars && settings.domain_expiry_api_registrars.length > 0 && <p className="mt-2 text-[10px] leading-5 text-slate-500">Configured registrar APIs: {settings.domain_expiry_api_registrars.join(", ")}.</p>}
+      <p className="mt-2 text-[10px] leading-5 text-slate-500">Configure one API profile per registrar in <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code>; the registrar entered for each domain must match a profile name. If no provider profiles are configured, the legacy single-provider configuration applies to any registrar. Keep API credentials in the server <code>.env</code>; they are not stored with domains or shown here.</p>
+      <form onSubmit={addDomain} className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+        <input value={domainName} onChange={(event) => setDomainName(event.target.value)} required maxLength={253} placeholder="Registered domain, e.g. example.com" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-cyan-500/50" />
+        <input value={registrarName} onChange={(event) => setRegistrarName(event.target.value)} required maxLength={100} placeholder="Registrar, e.g. GoDaddy or Cloudflare" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" />
+        <input value={domainRecipient} onChange={(event) => setDomainRecipient(event.target.value)} required type="email" maxLength={254} placeholder="Client email" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" />
+        <label className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-400">Alert days before
+          <input value={remindDaysBefore} onChange={(event) => setRemindDaysBefore(event.target.value)} required type="number" min="0" max="365" className="w-16 rounded border border-[#303747] bg-[#0d1015] px-2 py-1 text-sm text-slate-200" />
+        </label>
+        <button type="submit" disabled={busy} className="flex items-center justify-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2.5 text-xs font-medium text-cyan-300 disabled:opacity-50"><Plus size={14} />Add domain</button>
+      </form>
+      {domains.length > 0 && <div className="mt-3 space-y-2">{domains.map((domain) => {
+        const edits = domainEdits[domain.id] || {};
+        const days = domain.days_remaining;
+        const expiryStatus = domain.lookup_error
+          ? `Lookup failed: ${domain.lookup_error}`
+          : domain.expiry_date
+            ? days < 0 ? `Expired ${Math.abs(days)} days ago` : days === 0 ? "Expires today" : `${days} days remaining`
+            : "Waiting for first lookup";
+        return <article key={domain.id} className="rounded-lg border border-[#232834] bg-[#0d1015] p-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-slate-200">{domain.domain}</p>
+              <p className="mt-1 text-[10px] text-slate-500">Registrar: {domain.registrar} · Expiry: {domain.expiry_date || "Not available"} · {expiryStatus}</p>
+              {domain.last_checked_at && <p className="mt-1 text-[10px] text-slate-600">Last checked {new Date(domain.last_checked_at).toLocaleString()}</p>}
+              {domain.notification_error && <p role="alert" className="mt-1 text-[10px] text-amber-300">Reminder email not sent: {domain.notification_error}</p>}
+              {domain.last_notified_expiry === domain.expiry_date && <p className="mt-1 text-[10px] text-emerald-300">Reminder sent for this expiry date</p>}
+            </div>
+            <button type="button" onClick={() => removeDomain(domain)} disabled={busy} aria-label={`Stop monitoring ${domain.domain}`} className="rounded-md p-2 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"><Trash2 size={14} /></button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <label className="min-w-[220px] flex-1 text-[10px] text-slate-500">Client email
+              <input value={edits.recipient_email ?? domain.recipient_email} onChange={(event) => updateDomainEdit(domain, "recipient_email", event.target.value)} required type="email" maxLength={254} className="mt-1 w-full rounded border border-[#303747] bg-[#080a0d] px-2 py-1.5 text-xs text-slate-200" />
+            </label>
+            <label className="text-[10px] text-slate-500">Alert days before
+              <input value={edits.remind_days_before ?? domain.remind_days_before} onChange={(event) => updateDomainEdit(domain, "remind_days_before", event.target.value)} required type="number" min="0" max="365" className="mt-1 block w-24 rounded border border-[#303747] bg-[#080a0d] px-2 py-1.5 text-xs text-slate-200" />
+            </label>
+            <button type="button" onClick={() => saveDomain(domain)} disabled={busy} className="flex items-center gap-1.5 rounded-md border border-[#303747] px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><Save size={13} />Save</button>
+          </div>
+        </article>;
+      })}</div>}
     </div>
     {message && <p role="status" className="text-xs text-emerald-300">{message}</p>}
     {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}

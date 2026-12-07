@@ -4,8 +4,11 @@ import logging
 import math
 import os
 import re
+import smtplib
+import ssl
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -15,6 +18,16 @@ from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
+from domain_monitor import (
+    DomainMonitorError,
+    configured_expiry_api_registrars,
+    expiry_api_config,
+    lookup_expiry_date,
+    send_email,
+    smtp_configured,
+    validate_email,
+    normalize_domain,
+)
 from file_store import file_store, parse_time
 from gcp_inventory import GcpInventoryError, list_gcp_firewalls, list_gcp_instances
 from site_checks import _public_addresses, check_public_url, parse_public_url
@@ -29,6 +42,7 @@ SOURCE_ID = "docker-host"
 MONITOR_SITE = "monitor-dashboard"
 
 _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
+_domain_check_locks: dict[str, asyncio.Lock] = {}
 
 
 class ContainerActionRequest(BaseModel):
@@ -71,14 +85,29 @@ class SiteCreate(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
 
 
+class DomainCreate(BaseModel):
+    domain: str = Field(min_length=1, max_length=253)
+    registrar: str = Field(min_length=1, max_length=100)
+    recipient_email: str = Field(min_length=1, max_length=254)
+    remind_days_before: int = Field(default=15, ge=0, le=365)
+
+
+class DomainUpdate(BaseModel):
+    recipient_email: str | None = Field(default=None, max_length=254)
+    remind_days_before: int | None = Field(default=None, ge=0, le=365)
+
+
 _default_alert_settings = {
     "enabled": False,
     "recipients": [],
     "notify_stopped": True,
     "notify_cpu": True,
+    "notify_memory": True,
     "notify_recovery": True,
     "cpu_threshold": 80.0,
     "cpu_minutes": 5,
+    "memory_threshold": 85.0,
+    "memory_minutes": 5,
     "smtp_configured": False,
 }
 _alert_settings = file_store.load_alert_settings(_default_alert_settings)
@@ -90,6 +119,111 @@ def tracked_sessions(seconds: int):
         for session in file_store.active_sessions(seconds)
         if session.get("site") != MONITOR_SITE
     ]
+
+
+async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: float):
+    if not math.isfinite(mem_pct) or not 0 <= mem_pct <= 100:
+        return
+
+    settings = _alert_settings
+    state_key = f"{source_id}:memory"
+    threshold = settings["memory_threshold"]
+    recovery_threshold = max(threshold - 5, 0)
+    if mem_pct >= threshold:
+        since = datetime.now(timezone.utc) - timedelta(
+            minutes=settings["memory_minutes"] * 2,
+            seconds=30,
+        )
+        samples = [
+            row
+            for row in file_store.records_since("host-metrics", since)
+            if row.get("key") == source_id
+            and isinstance(row.get("mem_pct"), (int, float))
+            and math.isfinite(row["mem_pct"])
+            and 0 <= row["mem_pct"] <= 100
+        ]
+        samples.sort(key=lambda row: parse_time(row["ts"]))
+        sustained_samples = []
+        for row in reversed(samples):
+            if row["mem_pct"] < threshold:
+                break
+            sustained_samples.append(row)
+        if len(sustained_samples) < 2:
+            return
+        timestamps = [parse_time(row["ts"]) for row in sustained_samples]
+        timestamps.sort()
+        sustained = (
+            (timestamps[-1] - timestamps[0]).total_seconds() >= settings["memory_minutes"] * 60
+            and all(
+                (later - earlier).total_seconds() <= 60
+                for earlier, later in zip(timestamps, timestamps[1:])
+            )
+        )
+        if not sustained:
+            return
+        if not settings["enabled"] or not settings["notify_memory"]:
+            file_store.set_alert_state(state_key, False)
+            return
+        if not file_store.set_alert_state(state_key, True):
+            return
+        alert_type = "memory"
+        message = (
+            f"Host memory at {mem_pct:.1f}% (threshold {threshold:g}%) "
+            f"for {settings['memory_minutes']} min on {source_name}"
+        )
+        notify = True
+    elif mem_pct <= recovery_threshold:
+        if not file_store.set_alert_state(state_key, False):
+            return
+        if not settings["enabled"] or not settings["notify_memory"]:
+            return
+        alert_type = "memory_recovered"
+        message = f"Host memory recovered to {mem_pct:.1f}% on {source_name}"
+        notify = settings["notify_recovery"]
+    else:
+        return
+
+    emailed = False
+    error = None
+    recipients = settings["recipients"]
+    if notify:
+        if not recipients:
+            error = "No recipients set"
+        else:
+            failures = []
+            for recipient in recipients:
+                try:
+                    await asyncio.to_thread(
+                        send_email,
+                        recipient,
+                        f"[Expedite International] {message}",
+                        (
+                            f"{message}\n\nHost: {source_name}\n"
+                            f"Memory usage: {mem_pct:.1f}%\n"
+                            f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+                        ),
+                    )
+                except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+                    logger.warning("Memory alert email failed for %s: %s", source_name, exc)
+                    failures.append(str(exc)[:200])
+            emailed = not failures
+            if failures:
+                error = "; ".join(failures)
+    else:
+        error = "Recovery email notifications are disabled"
+
+    file_store.append_alert({
+        "id": uuid.uuid4().hex,
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": alert_type,
+        "container": "Host memory",
+        "source": source_name,
+        "key": source_id,
+        "message": message,
+        "emailed": emailed,
+        "error": error,
+        "recipients": recipients,
+    })
 
 
 async def refresh_snapshot():
@@ -138,7 +272,17 @@ async def refresh_snapshot():
 
     file_store.append_record(
         "host-metrics",
-        {"ts": now.isoformat(), "cpu": result["host"]["cpu"], "mem_pct": result["host"]["mem_pct"]},
+        {
+            "ts": now.isoformat(),
+            "key": SOURCE_ID,
+            "cpu": result["host"]["cpu"],
+            "mem_pct": result["host"]["mem_pct"],
+        },
+    )
+    await evaluate_host_memory_alert(
+        SOURCE_ID,
+        result["host"].get("hostname") or "Local Docker Engine",
+        float(result["host"]["mem_pct"]),
     )
     _snapshot = {"host": result["host"], "containers": containers, "updated_at": now, "error": None}
 
@@ -197,6 +341,77 @@ async def website_check_loop():
         await asyncio.sleep(60)
 
 
+async def check_domain_renewal(domain: dict):
+    lock = _domain_check_locks.setdefault(domain["id"], asyncio.Lock())
+    async with lock:
+        await _check_domain_renewal_locked(domain)
+
+
+async def _check_domain_renewal_locked(domain: dict):
+    domain_id = domain["id"]
+    try:
+        expiry = await lookup_expiry_date(
+            domain["domain"],
+            registrar=domain["registrar"],
+        )
+    except DomainMonitorError as exc:
+        file_store.record_domain_check(domain_id, error=str(exc))
+        logger.warning("Domain expiry check failed for %s: %s", domain["domain"], exc)
+        return
+
+    expiry_text = expiry.isoformat()
+    current = file_store.record_domain_check(domain_id, expiry_date=expiry_text)
+    if not current:
+        return
+    days_remaining = (expiry - datetime.now(timezone.utc).date()).days
+    if (
+        days_remaining > current["remind_days_before"]
+        or current.get("last_notified_expiry") == expiry_text
+    ):
+        return
+    if not smtp_configured():
+        error = "SMTP is not configured on the dashboard server"
+        file_store.record_domain_notification_error(domain_id, error)
+        logger.warning("Could not send renewal reminder for %s: %s", domain["domain"], error)
+        return
+
+    if days_remaining < 0:
+        timing = f"expired {-days_remaining} days ago"
+    elif days_remaining == 0:
+        timing = "expires today"
+    else:
+        timing = f"expires in {days_remaining} days"
+    subject = f"Domain renewal reminder: {domain['domain']} {timing}"
+    body = (
+        f"Renewal reminder for {domain['domain']}.\n\n"
+        f"Registrar: {domain['registrar']}\n"
+        f"Expiry date: {expiry_text}\n"
+        f"Status: {timing}\n"
+        f"Reminder threshold: {current['remind_days_before']} days before expiry\n"
+    )
+    try:
+        await asyncio.to_thread(send_email, current["recipient_email"], subject, body)
+    except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+        error = str(exc)[:300] or exc.__class__.__name__
+        file_store.record_domain_notification_error(domain_id, error)
+        logger.warning("Could not send renewal reminder for %s: %s", domain["domain"], error)
+        return
+    file_store.mark_domain_notified(domain_id, expiry_text)
+
+
+async def domain_renewal_loop():
+    while True:
+        domains = file_store.domains()
+        semaphore = asyncio.Semaphore(5)
+
+        async def check(domain):
+            async with semaphore:
+                await check_domain_renewal(domain)
+
+        await asyncio.gather(*(check(domain) for domain in domains))
+        await asyncio.sleep(24 * 60 * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     file_store.prune()
@@ -205,6 +420,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(traffic_snapshot_loop()),
         asyncio.create_task(prune_loop()),
         asyncio.create_task(website_check_loop()),
+        asyncio.create_task(domain_renewal_loop()),
     ]
     try:
         yield
@@ -490,6 +706,8 @@ async def agent_report(body: AgentReport, x_agent_token: str | None = Header(def
         "host-metrics",
         {"ts": now, "key": source_id, "cpu": host.get("cpu", 0), "mem_pct": host.get("mem_pct", 0)},
     )
+    if "mem_pct" in host:
+        await evaluate_host_memory_alert(source_id, agent["name"], float(host["mem_pct"]))
     return {"ok": True}
 
 
@@ -511,6 +729,73 @@ async def agent_command_result(
     agent_id = _require_agent(x_agent_token)
     if not file_store.complete_agent_command(agent_id, command_id, body.ok, body.output):
         raise HTTPException(404, "Command not found")
+    return {"ok": True}
+
+
+@app.get("/api/domains")
+async def list_domains():
+    today = datetime.now(timezone.utc).date()
+    result = []
+    for domain in file_store.domains():
+        expiry_text = domain.get("expiry_date")
+        try:
+            domain["days_remaining"] = (date.fromisoformat(expiry_text) - today).days if expiry_text else None
+        except ValueError:
+            domain["days_remaining"] = None
+        result.append(domain)
+    return result
+
+
+@app.post("/api/domains")
+async def add_domain(body: DomainCreate):
+    try:
+        domain = normalize_domain(body.domain)
+        recipient = validate_email(body.recipient_email)
+        registrar = body.registrar.strip()
+        if not registrar:
+            raise DomainMonitorError("Registrar is required")
+        domain_record = file_store.add_domain(
+            domain,
+            registrar,
+            recipient,
+            body.remind_days_before,
+        )
+        await check_domain_renewal(domain_record)
+        return next(
+            (item for item in file_store.domains() if item["id"] == domain_record["id"]),
+            domain_record,
+        )
+    except (DomainMonitorError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/domains/{domain_id}")
+async def update_domain(domain_id: str, body: DomainUpdate):
+    if not re.fullmatch(r"[a-f0-9]{32}", domain_id):
+        raise HTTPException(400, "Invalid domain ID")
+    updates = body.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(400, "Provide a recipient email or reminder threshold to update")
+    if "remind_days_before" in updates and updates["remind_days_before"] is None:
+        raise HTTPException(400, "Reminder days cannot be null")
+    try:
+        if "recipient_email" in updates:
+            updates["recipient_email"] = validate_email(updates["recipient_email"] or "")
+        updated = file_store.update_domain(domain_id, updates)
+    except (DomainMonitorError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not updated:
+        raise HTTPException(404, "Domain not found")
+    return updated
+
+
+@app.delete("/api/domains/{domain_id}")
+async def remove_domain(domain_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", domain_id):
+        raise HTTPException(400, "Invalid domain ID")
+    if not file_store.delete_domain(domain_id):
+        raise HTTPException(404, "Domain not found")
+    _domain_check_locks.pop(domain_id, None)
     return {"ok": True}
 
 
@@ -745,8 +1030,8 @@ async def traffic_live_history(
 
 
 @app.get("/api/alerts")
-async def list_alerts():
-    return []
+async def list_alerts(limit: int = Query(100, ge=1, le=500)):
+    return file_store.alerts(limit)
 
 
 class AlertSettings(BaseModel):
@@ -754,35 +1039,73 @@ class AlertSettings(BaseModel):
     recipients: list[str] = Field(default_factory=list)
     notify_stopped: bool = True
     notify_cpu: bool = True
+    notify_memory: bool = True
     notify_recovery: bool = True
     cpu_threshold: float = Field(80, ge=1, le=1000)
     cpu_minutes: int = Field(5, ge=1, le=120)
+    memory_threshold: float = Field(85, ge=1, le=100)
+    memory_minutes: int = Field(5, ge=1, le=120)
 
 
 @app.get("/api/alerts/settings")
 async def get_alert_settings():
-    return _alert_settings
+    return {**_alert_settings, "smtp_configured": smtp_configured()}
 
 
 @app.put("/api/alerts/settings")
 async def update_alert_settings(settings: AlertSettings):
-    _alert_settings.update(settings.model_dump())
-    _alert_settings["smtp_configured"] = False
+    data = settings.model_dump()
+    try:
+        data["recipients"] = [validate_email(recipient) for recipient in data["recipients"] if recipient.strip()]
+    except DomainMonitorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _alert_settings.update(data)
     file_store.save_alert_settings(_alert_settings)
-    return _alert_settings
+    return {**_alert_settings, "smtp_configured": smtp_configured()}
 
 
 @app.post("/api/alerts/test")
 async def test_alert():
-    raise HTTPException(503, "Email alerts are unavailable in file-backed mode")
+    if not smtp_configured():
+        raise HTTPException(503, "SMTP is not configured on the dashboard server")
+    recipients = _alert_settings.get("recipients") or []
+    if not recipients:
+        raise HTTPException(400, "Add at least one recipient email before sending a test")
+    sent_to = []
+    try:
+        for recipient in recipients:
+            address = validate_email(recipient)
+            await asyncio.to_thread(
+                send_email,
+                address,
+                "Infrastructure monitor SMTP test",
+                "This is a test email from the Expedite International monitoring dashboard.",
+            )
+            sent_to.append(address)
+    except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+        logger.warning("SMTP test failed: %s", exc)
+        raise HTTPException(502, f"Could not send test email: {str(exc)[:200]}") from exc
+    return {"ok": True, "sent_to": sent_to}
 
 
 @app.get("/api/settings")
 async def settings():
+    api_error = None
+    try:
+        api_configured = expiry_api_config() is not None
+        api_registrars = configured_expiry_api_registrars()
+    except DomainMonitorError as exc:
+        api_configured = False
+        api_registrars = []
+        api_error = str(exc)
     return {
         "self_container": "Local Docker Engine",
         "mode": "file-backed",
         "agent_enabled": True,
+        "domain_expiry_api_configured": api_configured,
+        "domain_expiry_api_registrars": api_registrars,
+        "domain_expiry_api_error": api_error,
+        "smtp_configured": smtp_configured(),
     }
 
 

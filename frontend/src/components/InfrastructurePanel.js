@@ -28,6 +28,59 @@ function RequirementCard({ icon: Icon, title, description, needs, testId }) {
   );
 }
 
+function getWebsitePort(url) {
+  try {
+    const parsed = new URL(url);
+    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    return { port, protocol: parsed.protocol === "https:" ? "HTTPS" : "HTTP" };
+  } catch {
+    return null;
+  }
+}
+
+function firewallAccessDetails(rule) {
+  const describe = (label, entries) => (entries || []).map((entry) => {
+    const protocol = String(entry.IPProtocol || "all").toUpperCase();
+    const ports = Array.isArray(entry.ports) && entry.ports.length ? entry.ports.join(", ") : null;
+    const access = ports ? `${protocol}: ${ports}` : protocol === "ALL" ? "All protocols / ports" : `${protocol}: all ports`;
+    return `${label} ${access}`;
+  });
+  const details = [
+    ...describe("Allow", rule.allowed),
+    ...describe("Deny", rule.denied),
+  ];
+  return details.length ? details.join(" · ") : "No protocol or port details";
+}
+
+function CertificateDetails({ site }) {
+  const certificate = site.check.tls;
+  const expiry = certificate.expires_at ? new Date(certificate.expires_at) : null;
+  const expiryText = expiry && !Number.isNaN(expiry.getTime())
+    ? expiry.toLocaleString()
+    : certificate.expires_at || "Unknown";
+  const fields = [
+    ["Status", certificate.valid ? "Valid" : "Expired"],
+    ["Issuer", certificate.issuer || "Unknown"],
+    ["Subject", certificate.subject || "Unknown"],
+    ["Expiry date", expiryText],
+    ["Remaining validity", certificate.days_remaining == null ? "Unknown" : `${certificate.days_remaining} days`],
+  ];
+  return (
+    <div className="rounded-md border border-[#f3eadc] bg-[#fffdfa] p-3" data-testid={`infra-certificate-${site.id}`}>
+      <div className="min-w-0">
+        <p className="truncate text-xs font-semibold text-stone-800">{site.name}</p>
+        <p className="mt-0.5 truncate font-mono text-[10px] text-stone-500">{site.url}</p>
+      </div>
+      <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2">
+        {fields.map(([label, value]) => <div key={label} className="min-w-0">
+          <dt className="text-[9px] uppercase tracking-wide text-stone-500">{label}</dt>
+          <dd className="mt-0.5 break-words text-[11px] text-stone-700">{value}</dd>
+        </div>)}
+      </dl>
+    </div>
+  );
+}
+
 function HostCard({ source }) {
   const host = source.host || {};
   const online = Boolean(source.online);
@@ -115,6 +168,11 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
   const sessionRows = Array.isArray(sessions) ? sessions : [];
   const monitoredSites = Array.isArray(websiteChecks) ? websiteChecks : [];
   const tlsChecks = monitoredSites.filter((site) => site.check?.tls);
+  const websitePorts = Array.from(new Map(monitoredSites.map((site) => {
+    const endpoint = getWebsitePort(site.url);
+    return endpoint ? [`${endpoint.port}/${endpoint.protocol}`, endpoint] : null;
+  }).filter(Boolean)).values()).sort((left, right) => Number(left.port) - Number(right.port));
+  const activeIngressRules = gcpFirewallRules.filter((rule) => rule.direction === "INGRESS" && !rule.disabled);
   const tlsValid = tlsChecks.filter((site) => site.check.tls.valid).length;
   const online = rows.filter((source) => source.online).length;
   const runningVms = gcpInstances.filter((instance) => instance.status === "RUNNING").length;
@@ -240,10 +298,24 @@ export function InfrastructurePanel({ sources, overview, containers, onNavigate 
           </article>)}
           {!monitoredSites.length && <RequirementCard icon={Activity} title="Website availability" description="Monitor public HTTP(S) page response and status once per minute." needs="Add public page URLs in Setup. Private URLs and nonstandard ports are rejected." testId="infra-websites-unconfigured" />}
           {tlsChecks.length ? <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid="infra-certificates-status">
-            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><LockKeyhole size={17} /></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">TLS certificates</h3><StateBadge tone={tlsValid === tlsChecks.length ? "good" : "waiting"}>{tlsValid}/{tlsChecks.length} valid</StateBadge></div><p className="mt-2 text-xs leading-5 text-stone-600">Certificate issuer, subject, expiry date, and remaining validity are read from HTTPS website checks.</p></div></div>
+            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><LockKeyhole size={17} /></div><div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">TLS certificates</h3><StateBadge tone={tlsValid === tlsChecks.length ? "good" : "waiting"}>{tlsValid}/{tlsChecks.length} valid</StateBadge></div>
+              <div className="mt-3 space-y-3">{tlsChecks.map((site) => <CertificateDetails key={site.id} site={site} />)}</div>
+            </div></div>
           </article> : <RequirementCard icon={LockKeyhole} title="TLS certificates" description="Certificate validity, issuer, expiry date, and days remaining." needs="Add an HTTPS website check to report certificate data." testId="infra-certificates-unconfigured" />}
           {gcpFirewallAvailable ? <article className="rounded-lg border border-[#eadfce] bg-[#fffdfa] p-4" data-testid="infra-firewall-status">
-            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><Shield size={17} /></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">GCP firewall posture</h3><StateBadge tone="good">{gcpFirewallRules.filter((rule) => !rule.disabled).length} active rules</StateBadge></div><div className="mt-2 space-y-1 text-[10px] leading-5 text-stone-600">{gcpFirewallRules.filter((rule) => rule.direction === "INGRESS" && !rule.disabled).slice(0, 4).map((rule) => <p key={rule.id} className="truncate">{rule.priority} · {rule.name} · {rule.source_ranges.join(", ") || "No source range"}</p>)}</div></div></div>
+            <div className="flex items-start gap-3"><div className="rounded-lg border border-emerald-600/15 bg-emerald-600/10 p-2 text-emerald-700"><Shield size={17} /></div><div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold text-stone-800">GCP firewall posture</h3><StateBadge tone="good">{gcpFirewallRules.filter((rule) => !rule.disabled).length} active rules</StateBadge></div>
+              <p className="mt-2 text-[10px] leading-5 text-stone-600">Website check ports: {websitePorts.length ? websitePorts.map((endpoint) => `${endpoint.port} (${endpoint.protocol})`).join(", ") : "No website checks configured"}</p>
+              <div className="mt-2 max-h-48 space-y-2 overflow-y-auto text-[10px] leading-5 text-stone-600">
+                {activeIngressRules.map((rule) => <div key={rule.id} className="border-t border-[#f3eadc] pt-1.5">
+                  <p className="font-medium text-stone-700">{rule.priority} · {rule.name}</p>
+                  <p className="break-words">Source: {rule.source_ranges.join(", ") || "No source range"}</p>
+                  <p className="break-words">{firewallAccessDetails(rule)}</p>
+                </div>)}
+                {!activeIngressRules.length && <p>No active ingress rules.</p>}
+              </div>
+            </div></div>
           </article> : <RequirementCard icon={Shield} title="Firewall posture" description="GCP VPC firewall rules from the Compute Engine API." needs={gcpFirewalls?.error || "Waiting for GCP firewall inventory."} testId="infra-firewall-unconfigured" />}
         </div>
       </section>

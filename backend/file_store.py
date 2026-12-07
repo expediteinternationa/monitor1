@@ -16,6 +16,7 @@ SESSION_RETENTION = timedelta(days=7)
 PAGEVIEW_RETENTION = timedelta(days=7)
 METRIC_RETENTION = timedelta(days=1)
 MAX_SESSIONS = 5000
+MAX_DOMAINS = 100
 
 
 def parse_time(value: str) -> datetime:
@@ -28,10 +29,13 @@ class FileStore:
         self.root = Path(root)
         self.sessions_path = self.root / "sessions.json"
         self.alert_settings_path = self.root / "alert-settings.json"
+        self.alerts_path = self.root / "alerts.json"
+        self.alert_states_path = self.root / "alert-states.json"
         self.agents_path = self.root / "agents.json"
         self.agent_commands_path = self.root / "agent-commands.json"
         self.sites_path = self.root / "sites.json"
         self.site_checks_path = self.root / "site-checks.json"
+        self.domains_path = self.root / "domains.json"
         self._lock = threading.RLock()
         for directory in ("pageviews", "metrics"):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
@@ -200,6 +204,32 @@ class FileStore:
     def save_alert_settings(self, settings: dict):
         with self._lock:
             self._write_json(self.alert_settings_path, {**settings, "smtp_configured": False})
+
+    def set_alert_state(self, key: str, active: bool) -> bool:
+        with self._lock:
+            states = self._read_json(self.alert_states_path, {})
+            if not isinstance(states, dict):
+                raise RuntimeError(f"Invalid alert state in {self.alert_states_path}")
+            if bool(states.get(key, False)) == active:
+                return False
+            states[key] = active
+            self._write_json(self.alert_states_path, states)
+            return True
+
+    def append_alert(self, alert: dict):
+        with self._lock:
+            alerts = self._read_json(self.alerts_path, [])
+            if not isinstance(alerts, list):
+                raise RuntimeError(f"Invalid alert history in {self.alerts_path}")
+            alerts.append(alert)
+            self._write_json(self.alerts_path, alerts[-500:])
+
+    def alerts(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            alerts = self._read_json(self.alerts_path, [])
+            if not isinstance(alerts, list):
+                raise RuntimeError(f"Invalid alert history in {self.alerts_path}")
+            return list(reversed(alerts[-limit:]))
 
     @staticmethod
     def _agent_token_hash(token: str) -> str:
@@ -428,6 +458,138 @@ class FileStore:
                 raise RuntimeError(f"Invalid website check data in {self.site_checks_path}")
             checks[site_id] = result
             self._write_json(self.site_checks_path, checks)
+
+    def add_domain(
+        self,
+        domain: str,
+        registrar: str,
+        recipient_email: str,
+        remind_days_before: int = 15,
+    ) -> dict:
+        normalized_domain = self._text(domain, 253).strip().lower()
+        registrar_name = self._text(registrar, 100).strip()
+        email = self._text(recipient_email, 254).strip()
+        if not normalized_domain or not registrar_name or not email:
+            raise ValueError("Domain, registrar, and client email are required")
+        if not 0 <= remind_days_before <= 365:
+            raise ValueError("Reminder days must be between 0 and 365")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            if len(domains) >= MAX_DOMAINS:
+                raise ValueError(f"A maximum of {MAX_DOMAINS} domains can be monitored")
+            if any(str(row.get("domain") or "").lower() == normalized_domain for row in domains.values()):
+                raise ValueError("This domain is already monitored")
+            item = {
+                "id": uuid.uuid4().hex,
+                "domain": normalized_domain,
+                "registrar": registrar_name,
+                "recipient_email": email,
+                "remind_days_before": remind_days_before,
+                "expiry_date": None,
+                "last_checked_at": None,
+                "lookup_error": None,
+                "notification_error": None,
+                "last_notified_expiry": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            domains[item["id"]] = item
+            self._write_json(self.domains_path, domains)
+        return dict(item)
+
+    def domains(self) -> list[dict]:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            return [dict(item) for item in domains.values()]
+
+    def update_domain(self, domain_id: str, updates: dict) -> dict | None:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return None
+            if "recipient_email" in updates:
+                recipient = self._text(updates["recipient_email"], 254).strip()
+                if recipient != item.get("recipient_email"):
+                    item["last_notified_expiry"] = None
+                item["recipient_email"] = recipient
+            if "remind_days_before" in updates:
+                item["remind_days_before"] = int(updates["remind_days_before"])
+            item["updated_at"] = datetime.now(timezone.utc).isoformat()
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+            return dict(item)
+
+    def delete_domain(self, domain_id: str) -> bool:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            if domain_id not in domains:
+                return False
+            del domains[domain_id]
+            self._write_json(self.domains_path, domains)
+        return True
+
+    def record_domain_check(
+        self,
+        domain_id: str,
+        *,
+        expiry_date: str | None = None,
+        error: str | None = None,
+    ) -> dict | None:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return None
+            if error:
+                item["lookup_error"] = self._text(error, 300)
+            else:
+                if item.get("expiry_date") != expiry_date:
+                    item["last_notified_expiry"] = None
+                    item["notification_error"] = None
+                item["expiry_date"] = expiry_date
+                item["lookup_error"] = None
+            item["last_checked_at"] = datetime.now(timezone.utc).isoformat()
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+            return dict(item)
+
+    def record_domain_notification_error(self, domain_id: str, error: str):
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return
+            item["notification_error"] = self._text(error, 300)
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+
+    def mark_domain_notified(self, domain_id: str, expiry_date: str) -> bool:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item or item.get("expiry_date") != expiry_date:
+                return False
+            item["last_notified_expiry"] = expiry_date
+            item["notification_error"] = None
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+        return True
 
     def prune(self):
         now = datetime.now(timezone.utc)
