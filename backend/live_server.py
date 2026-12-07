@@ -43,6 +43,7 @@ MONITOR_SITE = "monitor-dashboard"
 
 _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
 _domain_check_locks: dict[str, asyncio.Lock] = {}
+_monitor_started_at = datetime.now(timezone.utc)
 
 
 class ContainerActionRequest(BaseModel):
@@ -103,11 +104,18 @@ _default_alert_settings = {
     "notify_stopped": True,
     "notify_cpu": True,
     "notify_memory": True,
+    "notify_source_offline": True,
+    "notify_vm_offline": True,
+    "notify_website_down": True,
+    "notify_tls_expiry": True,
     "notify_recovery": True,
     "cpu_threshold": 80.0,
     "cpu_minutes": 5,
     "memory_threshold": 85.0,
     "memory_minutes": 5,
+    "source_offline_minutes": 1,
+    "website_down_checks": 2,
+    "tls_expiry_days": 30,
     "smtp_configured": False,
 }
 _alert_settings = file_store.load_alert_settings(_default_alert_settings)
@@ -121,71 +129,18 @@ def tracked_sessions(seconds: int):
     ]
 
 
-async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: float):
-    if not math.isfinite(mem_pct) or not 0 <= mem_pct <= 100:
-        return
-
-    settings = _alert_settings
-    state_key = f"{source_id}:memory"
-    threshold = settings["memory_threshold"]
-    recovery_threshold = max(threshold - 5, 0)
-    if mem_pct >= threshold:
-        since = datetime.now(timezone.utc) - timedelta(
-            minutes=settings["memory_minutes"] * 2,
-            seconds=30,
-        )
-        samples = [
-            row
-            for row in file_store.records_since("host-metrics", since)
-            if row.get("key") == source_id
-            and isinstance(row.get("mem_pct"), (int, float))
-            and math.isfinite(row["mem_pct"])
-            and 0 <= row["mem_pct"] <= 100
-        ]
-        samples.sort(key=lambda row: parse_time(row["ts"]))
-        sustained_samples = []
-        for row in reversed(samples):
-            if row["mem_pct"] < threshold:
-                break
-            sustained_samples.append(row)
-        if len(sustained_samples) < 2:
-            return
-        timestamps = [parse_time(row["ts"]) for row in sustained_samples]
-        timestamps.sort()
-        sustained = (
-            (timestamps[-1] - timestamps[0]).total_seconds() >= settings["memory_minutes"] * 60
-            and all(
-                (later - earlier).total_seconds() <= 60
-                for earlier, later in zip(timestamps, timestamps[1:])
-            )
-        )
-        if not sustained:
-            return
-        if not settings["enabled"] or not settings["notify_memory"]:
-            file_store.set_alert_state(state_key, False)
-            return
-        if not file_store.set_alert_state(state_key, True):
-            return
-        alert_type = "memory"
-        message = (
-            f"Host memory at {mem_pct:.1f}% (threshold {threshold:g}%) "
-            f"for {settings['memory_minutes']} min on {source_name}"
-        )
-        notify = True
-    elif mem_pct <= recovery_threshold:
-        if not file_store.set_alert_state(state_key, False):
-            return
-        if not settings["enabled"] or not settings["notify_memory"]:
-            return
-        alert_type = "memory_recovered"
-        message = f"Host memory recovered to {mem_pct:.1f}% on {source_name}"
-        notify = settings["notify_recovery"]
-    else:
-        return
-
+async def _record_fleet_alert(
+    *,
+    state_key: str,
+    alert_type: str,
+    source: str,
+    entity: str,
+    message: str,
+    notify: bool = True,
+):
     emailed = False
     error = None
-    recipients = settings["recipients"]
+    recipients = _alert_settings["recipients"]
     if notify:
         if not recipients:
             error = "No recipients set"
@@ -198,32 +153,301 @@ async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: 
                         recipient,
                         f"[Expedite International] {message}",
                         (
-                            f"{message}\n\nHost: {source_name}\n"
-                            f"Memory usage: {mem_pct:.1f}%\n"
+                            f"{message}\n\n{entity}: {source}\n"
                             f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
                         ),
                     )
                 except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
-                    logger.warning("Memory alert email failed for %s: %s", source_name, exc)
+                    logger.warning("Alert email failed for %s: %s", source, exc)
                     failures.append(str(exc)[:200])
             emailed = not failures
             if failures:
                 error = "; ".join(failures)
     else:
-        error = "Recovery email notifications are disabled"
+        error = "Recovery email alerts are disabled"
 
     file_store.append_alert({
         "id": uuid.uuid4().hex,
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": alert_type,
-        "container": "Host memory",
-        "source": source_name,
-        "key": source_id,
+        "entity": entity,
+        "container": entity,
+        "source": source,
+        "key": state_key,
         "message": message,
         "emailed": emailed,
         "error": error,
         "recipients": recipients,
     })
+
+
+async def _transition_fleet_alert(
+    state_key: str,
+    state: bool | str,
+    *,
+    alert_type: str,
+    source: str,
+    entity: str,
+    message: str,
+    notify: bool = True,
+) -> bool:
+    if not _alert_settings["enabled"] or not file_store.set_alert_state(state_key, state):
+        return False
+    await _record_fleet_alert(
+        state_key=state_key,
+        alert_type=alert_type,
+        source=source,
+        entity=entity,
+        message=message,
+        notify=notify,
+    )
+    return True
+
+
+async def evaluate_host_metric_alert(source_id: str, source_name: str, metric: str, value: float):
+    metric_settings = {
+        "cpu": ("notify_cpu", "cpu_threshold", "cpu_minutes", "CPU"),
+        "mem_pct": ("notify_memory", "memory_threshold", "memory_minutes", "Memory"),
+    }
+    if metric not in metric_settings or not math.isfinite(value) or value < 0:
+        return
+    if metric == "mem_pct" and value > 100:
+        return
+    if metric == "cpu" and value > 1000:
+        return
+
+    settings = _alert_settings
+    notify_key, threshold_key, duration_key, label = metric_settings[metric]
+    if not settings["enabled"] or not settings[notify_key]:
+        return
+    state_key = f"{source_id}:{'memory' if metric == 'mem_pct' else metric}"
+    threshold = settings[threshold_key]
+    duration = settings[duration_key]
+    recovery_threshold = max(threshold - 5, 0)
+    if value >= threshold:
+        since = datetime.now(timezone.utc) - timedelta(minutes=duration * 2, seconds=30)
+        samples = [
+            row
+            for row in file_store.records_since("host-metrics", since)
+            if row.get("key") == source_id
+            and isinstance(row.get(metric), (int, float))
+            and math.isfinite(row[metric])
+            and 0 <= row[metric] <= 100
+        ]
+        samples.sort(key=lambda row: parse_time(row["ts"]))
+        sustained_samples = []
+        for row in reversed(samples):
+            if row[metric] < threshold:
+                break
+            sustained_samples.append(row)
+        if len(sustained_samples) < 2:
+            return
+        timestamps = sorted(parse_time(row["ts"]) for row in sustained_samples)
+        sustained = (
+            (timestamps[-1] - timestamps[0]).total_seconds() >= duration * 60
+            and all(
+                (later - earlier).total_seconds() <= 60
+                for earlier, later in zip(timestamps, timestamps[1:])
+            )
+        )
+        if not sustained:
+            return
+        await _transition_fleet_alert(
+            state_key,
+            True,
+            alert_type="memory" if metric == "mem_pct" else "cpu",
+            source=source_name,
+            entity=f"VM {label}",
+            message=f"VM {label.lower()} at {value:.1f}% (threshold {threshold:g}%) for {duration} min on {source_name}",
+        )
+    elif value <= recovery_threshold:
+        await _transition_fleet_alert(
+            state_key,
+            False,
+            alert_type="memory_recovered" if metric == "mem_pct" else "cpu_recovered",
+            source=source_name,
+            entity=f"VM {label}",
+            message=f"VM {label.lower()} recovered to {value:.1f}% on {source_name}",
+            notify=settings["notify_recovery"],
+        )
+
+
+async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: float):
+    await evaluate_host_metric_alert(source_id, source_name, "mem_pct", mem_pct)
+
+
+async def evaluate_fleet_source_status():
+    settings = _alert_settings
+    if not settings["enabled"]:
+        return
+    monitor_sources = settings["notify_source_offline"]
+    monitor_agent_vms = settings["notify_vm_offline"]
+    if not monitor_sources and not monitor_agent_vms:
+        return
+
+    now = datetime.now(timezone.utc)
+    offline_after = timedelta(minutes=settings["source_offline_minutes"])
+    docker_name = _snapshot["host"].get("hostname") or "Local Docker Engine"
+    sources = [{
+        "id": SOURCE_ID,
+        "name": docker_name,
+        "last_seen": _snapshot["updated_at"] or _monitor_started_at,
+        "agent": False,
+    }]
+    for agent in file_store.agents():
+        sources.append({
+            "id": f"agent-{agent['id']}",
+            "name": agent["name"],
+            "last_seen": agent.get("last_seen") or agent.get("created_at"),
+            "agent": True,
+        })
+
+    for source in sources:
+        try:
+            last_seen = (
+                source["last_seen"]
+                if isinstance(source["last_seen"], datetime)
+                else parse_time(source["last_seen"])
+            )
+        except (TypeError, ValueError):
+            logger.warning("Skipping offline alert for %s with invalid last-seen timestamp", source["name"])
+            continue
+        state_key = f"source:{source['id']}:offline"
+        offline_seconds = max(0, int((now - last_seen).total_seconds()))
+        offline = now - last_seen >= offline_after
+        if monitor_sources:
+            await _transition_fleet_alert(
+                state_key,
+                offline,
+                alert_type="source_offline" if offline else "source_recovered",
+                source=source["name"],
+                entity="Fleet source",
+                message=(
+                    f"Fleet source {source['name']} has been offline for {offline_seconds} seconds"
+                    if offline
+                    else f"Fleet source {source['name']} is online again"
+                ),
+                notify=settings["notify_recovery"] if not offline else True,
+            )
+        if source["agent"] and monitor_agent_vms:
+            await _transition_fleet_alert(
+                f"agent-vm:{source['id']}:offline",
+                offline,
+                alert_type="vm_offline" if offline else "vm_recovered",
+                source=source["name"],
+                entity="Virtual machine (agent heartbeat)",
+                message=(
+                    f"Virtual machine {source['name']} has stopped reporting for {offline_seconds} seconds"
+                    if offline
+                    else f"Virtual machine {source['name']} is reporting again"
+                ),
+                notify=settings["notify_recovery"] if not offline else True,
+            )
+
+
+async def evaluate_gcp_vm_status(instances: list[dict]):
+    settings = _alert_settings
+    if not settings["enabled"] or not settings["notify_vm_offline"]:
+        return
+    for instance in instances:
+        name = instance.get("name") or instance.get("id") or "Unknown VM"
+        state_key = f"gcp-vm:{instance.get('id', name)}:offline"
+        status = str(instance.get("status") or "UNKNOWN").upper()
+        offline = status != "RUNNING"
+        await _transition_fleet_alert(
+            state_key,
+            offline,
+            alert_type="vm_offline" if offline else "vm_recovered",
+            source=name,
+            entity="GCP virtual machine",
+            message=(
+                f"GCP virtual machine {name} is {status}"
+                if offline
+                else f"GCP virtual machine {name} is running again"
+            ),
+            notify=settings["notify_recovery"] if not offline else True,
+        )
+
+
+async def fleet_source_alert_loop():
+    while True:
+        await evaluate_fleet_source_status()
+        await asyncio.sleep(15)
+
+
+async def gcp_vm_alert_loop():
+    project_id = os.environ.get("GCP_PROJECT_ID") or None
+    while True:
+        if _alert_settings["enabled"] and _alert_settings["notify_vm_offline"]:
+            try:
+                inventory = await list_gcp_instances(project_id)
+            except GcpInventoryError as exc:
+                logger.warning("GCP VM alert check unavailable: %s", exc)
+            else:
+                await evaluate_gcp_vm_status(inventory["instances"])
+        await asyncio.sleep(60)
+
+
+async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures: int):
+    settings = _alert_settings
+    if not settings["enabled"]:
+        return
+
+    site_id = site["id"]
+    site_name = site["name"]
+    down_key = f"site:{site_id}:down"
+    if settings["notify_website_down"]:
+        if result.get("up"):
+            await _transition_fleet_alert(
+                down_key,
+                False,
+                alert_type="website_recovered",
+                source=site_name,
+                entity="Website",
+                message=f"Website {site_name} is responding again ({site['url']})",
+                notify=settings["notify_recovery"],
+            )
+        elif consecutive_failures >= settings["website_down_checks"]:
+            reason = result.get("error") or f"HTTP {result.get('status_code') or 'check failed'}"
+            await _transition_fleet_alert(
+                down_key,
+                True,
+                alert_type="website_down",
+                source=site_name,
+                entity="Website",
+                message=f"Website {site_name} is down after {consecutive_failures} failed checks: {reason}",
+            )
+
+    tls = result.get("tls")
+    if not settings["notify_tls_expiry"] or not isinstance(tls, dict):
+        return
+    days_remaining = tls.get("days_remaining")
+    expires_at = tls.get("expires_at")
+    if not isinstance(days_remaining, (int, float)) or not isinstance(expires_at, str) or not expires_at:
+        return
+    tls_key = f"site:{site_id}:tls-expiry"
+    if days_remaining <= settings["tls_expiry_days"]:
+        await _transition_fleet_alert(
+            tls_key,
+            expires_at,
+            alert_type="tls_expiry",
+            source=site_name,
+            entity="TLS certificate",
+            message=(
+                f"TLS certificate for {site_name} expires in {int(days_remaining)} days "
+                f"({expires_at})"
+            ),
+        )
+    else:
+        await _transition_fleet_alert(
+            tls_key,
+            False,
+            alert_type="tls_recovered",
+            source=site_name,
+            entity="TLS certificate",
+            message=f"TLS certificate for {site_name} is renewed; {int(days_remaining)} days remain",
+            notify=settings["notify_recovery"],
+        )
 
 
 async def refresh_snapshot():
@@ -279,11 +503,9 @@ async def refresh_snapshot():
             "mem_pct": result["host"]["mem_pct"],
         },
     )
-    await evaluate_host_memory_alert(
-        SOURCE_ID,
-        result["host"].get("hostname") or "Local Docker Engine",
-        float(result["host"]["mem_pct"]),
-    )
+    source_name = result["host"].get("hostname") or "Local Docker Engine"
+    await evaluate_host_metric_alert(SOURCE_ID, source_name, "cpu", float(result["host"]["cpu"]))
+    await evaluate_host_memory_alert(SOURCE_ID, source_name, float(result["host"]["mem_pct"]))
     _snapshot = {"host": result["host"], "containers": containers, "updated_at": now, "error": None}
 
 
@@ -334,10 +556,20 @@ async def website_check_loop():
 
         async def check(site):
             async with semaphore:
-                return site["id"], await check_public_url(site["url"])
+                result = await check_public_url(site["url"])
+                previous = site.get("check") or {}
+                if result.get("up"):
+                    failures = 0
+                elif not previous.get("up"):
+                    failures = int(previous.get("consecutive_failures") or 1) + 1
+                else:
+                    failures = 1
+                result["consecutive_failures"] = failures
+                return site, result
 
-        for site_id, result in await asyncio.gather(*(check(site) for site in sites)):
-            file_store.record_site_check(site_id, result)
+        for site, result in await asyncio.gather(*(check(site) for site in sites)):
+            file_store.record_site_check(site["id"], result)
+            await evaluate_website_alerts(site, result, result["consecutive_failures"])
         await asyncio.sleep(60)
 
 
@@ -420,6 +652,8 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(traffic_snapshot_loop()),
         asyncio.create_task(prune_loop()),
         asyncio.create_task(website_check_loop()),
+        asyncio.create_task(fleet_source_alert_loop()),
+        asyncio.create_task(gcp_vm_alert_loop()),
         asyncio.create_task(domain_renewal_loop()),
     ]
     try:
@@ -706,6 +940,8 @@ async def agent_report(body: AgentReport, x_agent_token: str | None = Header(def
         "host-metrics",
         {"ts": now, "key": source_id, "cpu": host.get("cpu", 0), "mem_pct": host.get("mem_pct", 0)},
     )
+    if "cpu" in host:
+        await evaluate_host_metric_alert(source_id, agent["name"], "cpu", float(host["cpu"]))
     if "mem_pct" in host:
         await evaluate_host_memory_alert(source_id, agent["name"], float(host["mem_pct"]))
     return {"ok": True}
@@ -1040,11 +1276,18 @@ class AlertSettings(BaseModel):
     notify_stopped: bool = True
     notify_cpu: bool = True
     notify_memory: bool = True
+    notify_source_offline: bool = True
+    notify_vm_offline: bool = True
+    notify_website_down: bool = True
+    notify_tls_expiry: bool = True
     notify_recovery: bool = True
     cpu_threshold: float = Field(80, ge=1, le=1000)
     cpu_minutes: int = Field(5, ge=1, le=120)
     memory_threshold: float = Field(85, ge=1, le=100)
     memory_minutes: int = Field(5, ge=1, le=120)
+    source_offline_minutes: int = Field(1, ge=1, le=1440)
+    website_down_checks: int = Field(2, ge=1, le=10)
+    tls_expiry_days: int = Field(30, ge=1, le=365)
 
 
 @app.get("/api/alerts/settings")

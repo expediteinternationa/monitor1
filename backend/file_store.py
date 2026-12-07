@@ -205,12 +205,12 @@ class FileStore:
         with self._lock:
             self._write_json(self.alert_settings_path, {**settings, "smtp_configured": False})
 
-    def set_alert_state(self, key: str, active: bool) -> bool:
+    def set_alert_state(self, key: str, active: bool | str) -> bool:
         with self._lock:
             states = self._read_json(self.alert_states_path, {})
             if not isinstance(states, dict):
                 raise RuntimeError(f"Invalid alert state in {self.alert_states_path}")
-            if bool(states.get(key, False)) == active:
+            if states.get(key, False) == active:
                 return False
             states[key] = active
             self._write_json(self.alert_states_path, states)

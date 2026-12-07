@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { BellRing, Check, Mail, Save, Send } from "lucide-react";
 import { api } from "../lib/api";
 
-const initial = { enabled: true, recipients: [], notify_stopped: true, notify_cpu: true, notify_memory: true, notify_recovery: true, cpu_threshold: 80, cpu_minutes: 5, memory_threshold: 85, memory_minutes: 5 };
+const initial = { enabled: true, recipients: [], notify_stopped: true, notify_cpu: true, notify_memory: true, notify_source_offline: true, notify_vm_offline: true, notify_website_down: true, notify_tls_expiry: true, notify_recovery: true, cpu_threshold: 80, cpu_minutes: 5, memory_threshold: 85, memory_minutes: 5, source_offline_minutes: 1, website_down_checks: 2, tls_expiry_days: 30 };
 
 export function AlertsPanel() {
   const [settings, setSettings] = useState(initial);
@@ -42,9 +42,23 @@ export function AlertsPanel() {
       <form onSubmit={save} className="space-y-3">
         {toggle("enabled", "Enable email alerts")}
         <label className="block text-xs text-slate-400">Recipient emails<input value={recipients} onChange={(e) => setRecipients(e.target.value)} placeholder="ops@example.com, admin@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" /></label>
-        <div className="grid gap-2 sm:grid-cols-2">{toggle("notify_stopped", "Container stopped")}{toggle("notify_cpu", "High CPU")}{toggle("notify_memory", "High host memory")}{toggle("notify_recovery", "Recovery events")}</div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {toggle("notify_stopped", "Container stopped")}
+          {toggle("notify_cpu", "High VM CPU")}
+          {toggle("notify_memory", "High VM memory")}
+          {toggle("notify_source_offline", "Fleet source offline")}
+          {toggle("notify_vm_offline", "GCP VM offline")}
+          {toggle("notify_website_down", "Website down")}
+          {toggle("notify_tls_expiry", "TLS expiry")}
+          {toggle("notify_recovery", "Recovery events")}
+        </div>
         <div className="grid grid-cols-2 gap-3"><label className="text-xs text-slate-400">CPU threshold (%)<input type="number" min="1" max="1000" value={settings.cpu_threshold} onChange={(e) => update("cpu_threshold", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label><label className="text-xs text-slate-400">CPU duration (minutes)<input type="number" min="1" max="120" value={settings.cpu_minutes} onChange={(e) => update("cpu_minutes", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label></div>
         <div className="grid grid-cols-2 gap-3"><label className="text-xs text-slate-400">Memory threshold (%)<input type="number" min="1" max="100" value={settings.memory_threshold} onChange={(e) => update("memory_threshold", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label><label className="text-xs text-slate-400">Memory duration (minutes)<input type="number" min="1" max="120" value={settings.memory_minutes} onChange={(e) => update("memory_minutes", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label></div>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="text-xs text-slate-400">Source offline after (minutes)<input type="number" min="1" max="1440" value={settings.source_offline_minutes} onChange={(e) => update("source_offline_minutes", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label>
+          <label className="text-xs text-slate-400">Website failed checks<input type="number" min="1" max="10" value={settings.website_down_checks} onChange={(e) => update("website_down_checks", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label>
+          <label className="text-xs text-slate-400">TLS expiry warning (days)<input type="number" min="1" max="365" value={settings.tls_expiry_days} onChange={(e) => update("tls_expiry_days", Number(e.target.value))} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2 text-sm text-slate-200" /></label>
+        </div>
         <div className="flex flex-wrap gap-2 pt-2"><button disabled={busy} className="flex items-center gap-2 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-50"><Save size={14} />Save settings</button><button type="button" onClick={test} disabled={busy || !settings.smtp_configured} title={settings.smtp_configured ? "Send a test email" : "SMTP is not configured"} className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-45"><Send size={14} />Send test</button></div>
         {!settings.smtp_configured && <p className="flex items-center gap-2 text-xs text-amber-300"><Mail size={13} />SMTP credentials are not configured on the server.</p>}
         {message && <p role="status" className="flex items-center gap-1.5 text-xs text-emerald-300"><Check size={13} />{message}</p>}{error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
