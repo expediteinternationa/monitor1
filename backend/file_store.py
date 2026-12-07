@@ -1,6 +1,7 @@
 import json
 import hashlib
 import logging
+import math
 import os
 import secrets
 import threading
@@ -35,6 +36,7 @@ class FileStore:
         self.agent_commands_path = self.root / "agent-commands.json"
         self.sites_path = self.root / "sites.json"
         self.site_checks_path = self.root / "site-checks.json"
+        self.billing_path = self.root / "website-billing.json"
         self.domains_path = self.root / "domains.json"
         self._lock = threading.RLock()
         for directory in ("pageviews", "metrics"):
@@ -441,14 +443,26 @@ class FileStore:
         with self._lock:
             sites = self._read_json(self.sites_path, {})
             checks = self._read_json(self.site_checks_path, {})
-            if not isinstance(sites, dict) or not isinstance(checks, dict):
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(sites, dict) or not isinstance(checks, dict) or not isinstance(entries, dict):
                 raise RuntimeError("Invalid website monitoring data")
             if site_id not in sites:
                 return False
+            now = datetime.now(timezone.utc)
+            for entry in entries.values():
+                if entry.get("site_id") != site_id or entry.get("ends_at"):
+                    continue
+                tracking = entry.get("tracking") or {}
+                stop_at = now
+                if tracking.get("last_check_at"):
+                    stop_at = min(stop_at, parse_time(tracking["last_check_at"]) + timedelta(seconds=60))
+                self._close_billing_interval(entry, stop_at)
+                entry["ends_at"] = now.isoformat()
             del sites[site_id]
             checks.pop(site_id, None)
             self._write_json(self.sites_path, sites)
             self._write_json(self.site_checks_path, checks)
+            self._write_json(self.billing_path, entries)
         return True
 
     def record_site_check(self, site_id: str, result: dict):
@@ -458,6 +472,224 @@ class FileStore:
                 raise RuntimeError(f"Invalid website check data in {self.site_checks_path}")
             checks[site_id] = result
             self._write_json(self.site_checks_path, checks)
+
+    @staticmethod
+    def _billing_totals(entry: dict, now: datetime) -> dict:
+        start = parse_time(entry["starts_at"])
+        ends_at = parse_time(entry["ends_at"]) if entry.get("ends_at") else None
+        as_of = min(now, ends_at) if ends_at else now
+        live_seconds = float(entry.get("live_seconds", 0))
+        downtime_seconds = float(entry.get("downtime_seconds", 0))
+        tracking = entry.get("tracking") or {}
+        state = tracking.get("state")
+        started_at = tracking.get("started_at")
+        last_check_at = tracking.get("last_check_at")
+        if state in {"up", "down"} and started_at:
+            interval_start = max(start, parse_time(started_at))
+            interval_end = as_of
+            if last_check_at:
+                interval_end = min(interval_end, parse_time(last_check_at) + timedelta(seconds=90))
+            if interval_end > interval_start:
+                seconds = (interval_end - interval_start).total_seconds()
+                if state == "up":
+                    live_seconds += seconds
+                else:
+                    downtime_seconds += seconds
+        live_seconds += float(entry.get("manual_live_seconds", 0))
+        downtime_seconds += float(entry.get("manual_downtime_seconds", 0))
+        live_hours = live_seconds / 3600
+        downtime_hours = downtime_seconds / 3600
+        return {
+            "live_hours": live_hours,
+            "downtime_hours": downtime_hours,
+            "amount": round(live_hours * float(entry["hourly_rate"]), 2),
+            "active": ends_at is None or ends_at > now,
+        }
+
+    def billing_entries(self) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            return [
+                {**entry, **self._billing_totals(entry, now)}
+                for entry in sorted(entries.values(), key=lambda row: row["created_at"], reverse=True)
+            ]
+
+    def create_billing_entry(
+        self,
+        site: dict,
+        starts_at: str,
+        ends_at: str | None,
+        hourly_rate: float,
+        currency: str,
+    ) -> dict:
+        start = parse_time(starts_at)
+        end = parse_time(ends_at) if ends_at else None
+        if end and end <= start:
+            raise ValueError("Billing end date must be after its start date")
+        if not math.isfinite(float(hourly_rate)) or hourly_rate <= 0:
+            raise ValueError("Hourly rate must be greater than zero")
+        now = datetime.now(timezone.utc)
+        entry = {
+            "id": uuid.uuid4().hex,
+            "site_id": site["id"],
+            "website_name": site["name"],
+            "website_url": site["url"],
+            "starts_at": start.isoformat(),
+            "ends_at": end.isoformat() if end else None,
+            "hourly_rate": float(hourly_rate),
+            "currency": currency,
+            "live_seconds": 0.0,
+            "downtime_seconds": 0.0,
+            "manual_live_seconds": 0.0,
+            "manual_downtime_seconds": 0.0,
+            "tracking": {"state": "unknown", "started_at": None, "last_check_at": None},
+            "created_at": now.isoformat(),
+        }
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entries[entry["id"]] = entry
+            self._write_json(self.billing_path, entries)
+        return {**entry, **self._billing_totals(entry, now)}
+
+    def record_billing_check(
+        self,
+        site_id: str,
+        result: dict,
+        down_threshold: int,
+    ):
+        checked_at = parse_time(result["checked_at"])
+        failures = int(result.get("consecutive_failures") or 0)
+        confirmed_down = not result.get("up") and failures >= down_threshold
+        first_failure_at = result.get("first_failure_at")
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            changed = False
+            for entry in entries.values():
+                if entry.get("site_id") != site_id or (entry.get("ends_at") and parse_time(entry["ends_at"]) <= checked_at):
+                    continue
+                start = parse_time(entry["starts_at"])
+                end = parse_time(entry["ends_at"]) if entry.get("ends_at") else None
+                if checked_at < start:
+                    continue
+                tracking = entry.setdefault("tracking", {"state": "unknown"})
+                last_check_at = tracking.get("last_check_at")
+                if last_check_at:
+                    previous_check = parse_time(last_check_at)
+                    if checked_at - previous_check > timedelta(minutes=3):
+                        close_at = min(checked_at, previous_check + timedelta(seconds=60))
+                        self._close_billing_interval(entry, close_at)
+                        tracking["state"] = "unknown"
+                        tracking["started_at"] = None
+
+                desired_state = "down" if confirmed_down else "up" if result.get("up") else None
+                if tracking.get("state") == "down" and not result.get("up"):
+                    desired_state = "down"
+                if desired_state:
+                    transition_at = (
+                        parse_time(first_failure_at)
+                        if desired_state == "down" and first_failure_at
+                        else checked_at
+                    )
+                    transition_at = max(start, transition_at)
+                    if end:
+                        transition_at = min(end, transition_at)
+                    if tracking.get("state") != desired_state:
+                        self._close_billing_interval(entry, transition_at)
+                        if not end or transition_at < end:
+                            tracking["state"] = desired_state
+                            tracking["started_at"] = transition_at.isoformat()
+                        else:
+                            tracking["state"] = "unknown"
+                            tracking["started_at"] = None
+                tracking["last_check_at"] = checked_at.isoformat()
+                changed = True
+            if changed:
+                self._write_json(self.billing_path, entries)
+
+    @staticmethod
+    def _close_billing_interval(entry: dict, ended_at: datetime):
+        tracking = entry.setdefault("tracking", {})
+        state = tracking.get("state")
+        started_at = tracking.get("started_at")
+        if state not in {"up", "down"} or not started_at:
+            return
+        interval_start = max(parse_time(entry["starts_at"]), parse_time(started_at))
+        interval_end = min(ended_at, parse_time(entry["ends_at"])) if entry.get("ends_at") else ended_at
+        if interval_end > interval_start:
+            duration = (interval_end - interval_start).total_seconds()
+            key = "live_seconds" if state == "up" else "downtime_seconds"
+            entry[key] = float(entry.get(key, 0)) + duration
+        tracking["state"] = "unknown"
+        tracking["started_at"] = None
+
+    def add_billing_backfill(self, entry_id: str, live_hours: float, downtime_hours: float) -> dict | None:
+        if not all(math.isfinite(value) and value >= 0 for value in (live_hours, downtime_hours)):
+            raise ValueError("Previous live and downtime hours must be non-negative numbers")
+        if live_hours == 0 and downtime_hours == 0:
+            raise ValueError("Enter previous live hours, downtime hours, or both")
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entry = entries.get(entry_id)
+            if not entry:
+                return None
+            entry["manual_live_seconds"] = float(entry.get("manual_live_seconds", 0)) + live_hours * 3600
+            entry["manual_downtime_seconds"] = (
+                float(entry.get("manual_downtime_seconds", 0)) + downtime_hours * 3600
+            )
+            self._write_json(self.billing_path, entries)
+            return {**entry, **self._billing_totals(entry, now)}
+
+    def stop_billing_entry(self, entry_id: str) -> dict | None:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entry = entries.get(entry_id)
+            if not entry:
+                return None
+            if not entry.get("ends_at"):
+                tracking = entry.get("tracking") or {}
+                stop_at = now
+                if tracking.get("last_check_at"):
+                    stop_at = min(stop_at, parse_time(tracking["last_check_at"]) + timedelta(seconds=60))
+                self._close_billing_interval(entry, stop_at)
+                entry["ends_at"] = now.isoformat()
+                self._write_json(self.billing_path, entries)
+            return {**entry, **self._billing_totals(entry, now)}
+
+    def delete_billing_entry(self, entry_id: str) -> bool:
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            if entry_id not in entries:
+                return False
+            del entries[entry_id]
+            self._write_json(self.billing_path, entries)
+        return True
+
+    def billing_summary_for_site(self, site_id: str) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            return [
+                {**entry, **self._billing_totals(entry, now)}
+                for entry in entries.values()
+                if entry.get("site_id") == site_id
+            ]
 
     def add_domain(
         self,
@@ -491,6 +723,10 @@ class FileStore:
                 "expiry_date": None,
                 "last_checked_at": None,
                 "lookup_error": None,
+                "dns_records": [],
+                "nameservers": [],
+                "subscriptions": [],
+                "resource_errors": {},
                 "notification_error": None,
                 "last_notified_expiry": None,
                 "created_at": now,
@@ -526,6 +762,84 @@ class FileStore:
             domains[domain_id] = item
             self._write_json(self.domains_path, domains)
             return dict(item)
+
+    def record_domain_resources(self, domain_id: str, resources: dict) -> dict | None:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return None
+            for field in ("dns_records", "nameservers", "resource_errors"):
+                if field in resources:
+                    item[field] = resources[field]
+
+            if "subscriptions" in resources:
+                previous = {
+                    row.get("id"): row
+                    for row in item.get("subscriptions", [])
+                    if isinstance(row, dict) and row.get("id")
+                }
+                subscriptions = []
+                for row in resources["subscriptions"]:
+                    old = previous.get(row.get("id"), {})
+                    current = dict(row)
+                    if old.get("expiry_date") == current.get("expiry_date"):
+                        current["last_notified_expiry"] = old.get("last_notified_expiry")
+                        current["notification_error"] = old.get("notification_error")
+                    else:
+                        current["last_notified_expiry"] = None
+                        current["notification_error"] = None
+                    subscriptions.append(current)
+                item["subscriptions"] = subscriptions
+
+            item["updated_at"] = datetime.now(timezone.utc).isoformat()
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+            return dict(item)
+
+    def record_domain_subscription_notification_error(
+        self,
+        domain_id: str,
+        subscription_id: str,
+        error: str,
+    ):
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return
+            for subscription in item.get("subscriptions", []):
+                if subscription.get("id") == subscription_id:
+                    subscription["notification_error"] = self._text(error, 300)
+                    break
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+
+    def mark_domain_subscription_notified(
+        self,
+        domain_id: str,
+        subscription_id: str,
+        expiry_date: str,
+    ) -> bool:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return False
+            for subscription in item.get("subscriptions", []):
+                if subscription.get("id") == subscription_id and subscription.get("expiry_date") == expiry_date:
+                    subscription["last_notified_expiry"] = expiry_date
+                    subscription["notification_error"] = None
+                    domains[domain_id] = item
+                    self._write_json(self.domains_path, domains)
+                    return True
+        return False
 
     def delete_domain(self, domain_id: str) -> bool:
         with self._lock:

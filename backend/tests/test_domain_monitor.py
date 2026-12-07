@@ -87,6 +87,232 @@ def test_domain_expiry_api_selects_provider_by_registrar(monkeypatch):
     assert domain_monitor.configured_expiry_api_registrars() == ["GoDaddy", "Cloudflare"]
 
 
+def test_cloudflare_registrar_profile_reads_expiry_dns_and_nameservers(monkeypatch):
+    profile = {
+        "auth_header": "Authorization",
+        "auth_value": "Bearer cf-token",
+        "zone_id_by_domain": {"example.com": "zone-123"},
+        "expiry": {
+            "url_template": "https://api.cloudflare.com/client/v4/accounts/account-123/registrar/registrations/{domain}",
+            "date_path": "result.expires_at",
+        },
+        "dns": {
+            "url_template": "https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records",
+            "items_path": "result",
+            "fields": {
+                "type": "type",
+                "name": "name",
+                "value": "content",
+                "ttl": "ttl",
+            },
+        },
+        "nameservers": {
+            "url_template": "https://api.cloudflare.com/client/v4/zones/{zone_id}",
+            "path": "result.name_servers",
+        },
+    }
+    monkeypatch.setenv("DOMAIN_EXPIRY_PROVIDERS_JSON", json.dumps({"Cloudflare": profile}))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if "/registrar/registrations/" in request.url.path:
+            return httpx.Response(200, json={"result": {"expires_at": "2027-05-04T00:00:00Z"}})
+        if request.url.path.endswith("/dns_records"):
+            return httpx.Response(200, json={"result": [{
+                "type": "A",
+                "name": "example.com",
+                "content": "203.0.113.1",
+                "ttl": 1,
+            }]})
+        return httpx.Response(200, json={"result": {"name_servers": ["ns1.example.net", "ns2.example.net"]}})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            expiry = await domain_monitor.lookup_expiry_date(
+                "example.com",
+                registrar="Cloudflare",
+                client=client,
+            )
+            resources = await domain_monitor.lookup_domain_resources(
+                "example.com",
+                registrar="Cloudflare",
+                client=client,
+            )
+            return expiry, resources
+
+    expiry, resources = asyncio.run(run())
+    assert expiry == date(2027, 5, 4)
+    assert resources["dns_records"] == [{
+        "type": "A",
+        "name": "example.com",
+        "value": "203.0.113.1",
+        "ttl": 1,
+    }]
+    assert resources["nameservers"] == ["ns1.example.net", "ns2.example.net"]
+    assert all(request.headers["Authorization"] == "Bearer cf-token" for request in requests)
+    assert any(request.url.path.endswith("/zones/zone-123/dns_records") for request in requests)
+    assert any(request.url.path.endswith("/zones/zone-123") for request in requests)
+
+
+def test_subscription_list_api_selects_domain_registration_expiry(monkeypatch):
+    monkeypatch.setenv(
+        "DOMAIN_EXPIRY_PROVIDERS_JSON",
+        json.dumps({
+            "GoDaddy": {
+                "auth_header": "Authorization",
+                "auth_value": "sso-key test-key:test-secret",
+                "expiry": {
+                    "url_template": "https://api.godaddy.com/v1/subscriptions",
+                    "items_path": "subscriptions",
+                    "match_path": "label",
+                    "match_mode": "exact",
+                    "filter_path": "product.namespace",
+                    "filter_value": "domain",
+                    "date_path": "expiresAt",
+                    "status_path": "status",
+                    "ignored_statuses": ["FREEMIUM"],
+                },
+            },
+        }),
+    )
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "subscriptions": [
+                {
+                    "label": "DFORM.CO.IN",
+                    "status": "FREEMIUM",
+                    "expiresAt": "9999-12-31T07:00:00.000Z",
+                    "product": {"namespace": "wsb"},
+                },
+                {
+                    "label": "DFORM.CO.IN",
+                    "status": "ACTIVE",
+                    "expiresAt": "2035-11-11T19:45:53.000Z",
+                    "product": {"namespace": "domain"},
+                },
+            ],
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await domain_monitor.lookup_expiry_date(
+                "dform.co.in",
+                registrar="GoDaddy",
+                client=client,
+            )
+
+    assert asyncio.run(run()) == date(2035, 11, 11)
+    assert requests[0].url.path == "/v1/subscriptions"
+    assert requests[0].headers["Authorization"] == "sso-key test-key:test-secret"
+
+
+def test_generic_registrar_resources_map_dns_nameservers_and_linked_subscriptions(monkeypatch):
+    monkeypatch.setenv(
+        "DOMAIN_EXPIRY_PROVIDERS_JSON",
+        json.dumps({
+            "ExampleRegistrar": {
+                "auth_header": "Authorization",
+                "auth_value": "Bearer test-token",
+                "dns": {
+                    "url_template": "https://api.registrar.example/domains/{domain}/records",
+                    "fields": {
+                        "type": "type",
+                        "name": "name",
+                        "value": "data",
+                        "ttl": "ttl",
+                    },
+                },
+                "nameservers": {
+                    "url_template": "https://api.registrar.example/domains/{domain}",
+                    "path": "nameServers",
+                },
+                "subscriptions": {
+                    "url_template": "https://api.registrar.example/subscriptions",
+                    "items_path": "subscriptions",
+                    "match_path": "label",
+                    "match_mode": "domain_or_email",
+                    "date_path": "expiresAt",
+                    "id_path": "subscriptionId",
+                    "name_path": "product.label",
+                    "status_path": "status",
+                    "ignored_statuses": ["FREEMIUM"],
+                },
+            },
+        }),
+    )
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path.endswith("/records"):
+            return httpx.Response(200, json=[
+                {"type": "A", "name": "@", "data": "203.0.113.10", "ttl": 3600},
+            ])
+        if request.url.path.endswith("/subscriptions"):
+            return httpx.Response(200, json={
+                "subscriptions": [
+                    {
+                        "subscriptionId": "domain-1",
+                        "label": "dform.co.in",
+                        "status": "ACTIVE",
+                        "expiresAt": "2035-11-11T19:45:53.000Z",
+                        "product": {"label": "Domain registration"},
+                    },
+                    {
+                        "subscriptionId": "mail-1",
+                        "label": "info@dform.co.in",
+                        "status": "ACTIVE",
+                        "expiresAt": "2027-01-31T07:00:00.000Z",
+                        "product": {"label": "Email plan"},
+                    },
+                    {
+                        "subscriptionId": "free-1",
+                        "label": "dform.co.in",
+                        "status": "FREEMIUM",
+                        "expiresAt": "9999-12-31T07:00:00.000Z",
+                        "product": {"label": "Free website"},
+                    },
+                ],
+            })
+        return httpx.Response(200, json={"nameServers": ["ns1.example.net", "ns2.example.net"]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await domain_monitor.lookup_domain_resources(
+                "dform.co.in",
+                registrar="ExampleRegistrar",
+                client=client,
+            )
+
+    result = asyncio.run(run())
+
+    assert result["dns_records"] == [
+        {"type": "A", "name": "@", "value": "203.0.113.10", "ttl": 3600},
+    ]
+    assert result["nameservers"] == ["ns1.example.net", "ns2.example.net"]
+    assert result["subscriptions"] == [
+        {
+            "id": "domain-1",
+            "name": "Domain registration",
+            "status": "ACTIVE",
+            "expiry_date": "2035-11-11",
+        },
+        {
+            "id": "mail-1",
+            "name": "Email plan",
+            "status": "ACTIVE",
+            "expiry_date": "2027-01-31",
+        },
+    ]
+    assert result["resource_errors"] == {}
+    assert len(requests) == 3
+    assert all(request.headers["Authorization"] == "Bearer test-token" for request in requests)
+
+
 def test_domain_expiry_api_does_not_fallback_to_another_provider(monkeypatch):
     monkeypatch.setenv(
         "DOMAIN_EXPIRY_PROVIDERS_JSON",
@@ -183,6 +409,63 @@ def test_domain_store_persists_reminder_settings_and_check_results(tmp_path):
     assert store.domains() == []
 
 
+def test_domain_store_preserves_subscription_notification_state_until_expiry_changes(tmp_path):
+    store = FileStore(tmp_path)
+    domain = store.add_domain("example.com", "Registrar", "client@example.com", 15)
+    first = {
+        "id": "mail-plan",
+        "name": "Email plan",
+        "status": "ACTIVE",
+        "expiry_date": "2027-01-31",
+    }
+
+    store.record_domain_resources(domain["id"], {"subscriptions": [first]})
+    assert store.mark_domain_subscription_notified(domain["id"], "mail-plan", "2027-01-31")
+    store.record_domain_resources(domain["id"], {"subscriptions": [first]})
+    assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] == "2027-01-31"
+
+    changed = {**first, "expiry_date": "2028-01-31"}
+    store.record_domain_resources(domain["id"], {"subscriptions": [changed]})
+    assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] is None
+
+
+def test_subscription_renewal_alert_uses_global_recipients_once(tmp_path, monkeypatch):
+    store = FileStore(tmp_path)
+    domain = store.add_domain("example.com", "Registrar", "client@example.com", 15)
+    fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(live_server, "datetime", FixedDateTime)
+    monkeypatch.setattr(live_server, "file_store", store)
+    monkeypatch.setattr(live_server, "_alert_settings", {
+        "enabled": True,
+        "recipients": ["ops@example.com", "admin@example.com"],
+    })
+    monkeypatch.setattr(live_server, "smtp_configured", lambda: True)
+    sent = []
+    monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
+    expiry = (fixed_now.date() + timedelta(days=10)).isoformat()
+    store.record_domain_resources(domain["id"], {
+        "subscriptions": [{
+            "id": "mail-plan",
+            "name": "Email plan",
+            "status": "ACTIVE",
+            "expiry_date": expiry,
+        }],
+    })
+    current = store.domains()[0]
+
+    asyncio.run(live_server._check_domain_subscription_reminders(current))
+    asyncio.run(live_server._check_domain_subscription_reminders(store.domains()[0]))
+
+    assert [message[0] for message in sent] == ["ops@example.com", "admin@example.com"]
+    assert store.domains()[0]["subscriptions"][0]["last_notified_expiry"] == expiry
+
+
 def test_due_domain_reminder_is_sent_once_per_expiry_date(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
     domain = store.add_domain("example.com", "Registrar", "client@example.com", 15)
@@ -190,7 +473,7 @@ def test_due_domain_reminder_is_sent_once_per_expiry_date(tmp_path, monkeypatch)
     monkeypatch.setattr(live_server, "smtp_configured", lambda: True)
     sent = []
 
-    async def expiry_lookup(_domain):
+    async def expiry_lookup(_domain, registrar=None):
         return datetime.now(timezone.utc).date() + timedelta(days=15)
 
     def send_email(*args):

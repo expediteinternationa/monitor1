@@ -145,3 +145,62 @@ def test_website_and_tls_alert_thresholds_are_configurable(tmp_path, monkeypatch
     assert [alert["type"] for alert in store.alerts()] == [
         "tls_expiry", "website_recovered", "website_down",
     ]
+
+
+def test_smtp_test_uses_unsaved_recipients_and_deduplicates(monkeypatch):
+    sent = []
+    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM", "monitor@example.com")
+    monkeypatch.delenv("SMTP_USER", raising=False)
+    monkeypatch.delenv("SMTP_USERNAME", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
+
+    result = asyncio.run(live_server.test_alert(
+        live_server.AlertTestRequest(recipients=[" ops@example.com ", "ops@example.com"]),
+    ))
+
+    assert result == {"ok": True, "sent_to": ["ops@example.com"]}
+    assert len(sent) == 1
+    assert sent[0][0] == "ops@example.com"
+
+
+def test_smtp_test_rejects_invalid_submitted_recipient(monkeypatch):
+    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM", "monitor@example.com")
+
+    try:
+        asyncio.run(live_server.test_alert(
+            live_server.AlertTestRequest(recipients=["not-an-email"]),
+        ))
+    except live_server.HTTPException as exc:
+        assert exc.status_code == 400
+        assert "valid" in exc.detail.lower()
+    else:
+        raise AssertionError("Invalid recipient should be rejected")
+
+
+def test_website_down_email_includes_billing_totals(tmp_path, monkeypatch):
+    store, sent = _configure(tmp_path, monkeypatch)
+    site = {"id": "site-id", "name": "Main site", "url": "https://example.com"}
+    start = datetime.now(timezone.utc) - timedelta(minutes=5)
+    entry = store.create_billing_entry(site, start.isoformat(), None, 1000, "INR")
+    store.record_billing_check(site["id"], {
+        "checked_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        "up": True,
+        "consecutive_failures": 0,
+    }, down_threshold=2)
+
+    asyncio.run(live_server.evaluate_website_alerts(
+        site,
+        {"up": False, "error": "connection failed"},
+        consecutive_failures=2,
+    ))
+
+    assert len(sent) == 1
+    assert "Website billing totals" in sent[0][2]
+    assert "live" in sent[0][2]
+    assert "downtime" in sent[0][2]
+    assert "estimated payable INR" in sent[0][2]

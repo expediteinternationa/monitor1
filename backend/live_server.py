@@ -21,8 +21,10 @@ from docker_utils import docker_action, docker_logs, is_monitor_container, poll_
 from domain_monitor import (
     DomainMonitorError,
     configured_expiry_api_registrars,
+    configured_registrar_apis,
     expiry_api_config,
     lookup_expiry_date,
+    lookup_domain_resources,
     send_email,
     smtp_configured,
     validate_email,
@@ -86,6 +88,19 @@ class SiteCreate(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
 
 
+class WebsiteBillingCreate(BaseModel):
+    site_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    starts_at: datetime
+    ends_at: datetime | None = None
+    hourly_rate: float = Field(gt=0, le=1_000_000_000)
+    currency: Literal["INR", "USD", "EUR", "GBP", "AUD", "CAD", "SGD"] = "INR"
+
+
+class WebsiteBillingBackfill(BaseModel):
+    live_hours: float = Field(default=0, ge=0, le=100_000)
+    downtime_hours: float = Field(default=0, ge=0, le=100_000)
+
+
 class DomainCreate(BaseModel):
     domain: str = Field(min_length=1, max_length=253)
     registrar: str = Field(min_length=1, max_length=100)
@@ -137,6 +152,7 @@ async def _record_fleet_alert(
     entity: str,
     message: str,
     notify: bool = True,
+    details: str | None = None,
 ):
     emailed = False
     error = None
@@ -146,6 +162,7 @@ async def _record_fleet_alert(
             error = "No recipients set"
         else:
             failures = []
+            detail_section = f"\n\n{details}" if details else ""
             for recipient in recipients:
                 try:
                     await asyncio.to_thread(
@@ -154,6 +171,7 @@ async def _record_fleet_alert(
                         f"[Expedite International] {message}",
                         (
                             f"{message}\n\n{entity}: {source}\n"
+                            f"{detail_section}\n\n"
                             f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
                         ),
                     )
@@ -175,6 +193,7 @@ async def _record_fleet_alert(
         "source": source,
         "key": state_key,
         "message": message,
+        "details": details,
         "emailed": emailed,
         "error": error,
         "recipients": recipients,
@@ -190,6 +209,7 @@ async def _transition_fleet_alert(
     entity: str,
     message: str,
     notify: bool = True,
+    details: str | None = None,
 ) -> bool:
     if not _alert_settings["enabled"] or not file_store.set_alert_state(state_key, state):
         return False
@@ -200,6 +220,7 @@ async def _transition_fleet_alert(
         entity=entity,
         message=message,
         notify=notify,
+        details=details,
     )
     return True
 
@@ -388,6 +409,20 @@ async def gcp_vm_alert_loop():
         await asyncio.sleep(60)
 
 
+def _website_billing_details(site_id: str) -> str | None:
+    entries = file_store.billing_summary_for_site(site_id)
+    if not entries:
+        return None
+    lines = ["Website billing totals:"]
+    for entry in entries:
+        lines.append(
+            f"- {entry['website_name']}: live {entry['live_hours']:.2f} h, "
+            f"downtime {entry['downtime_hours']:.2f} h, "
+            f"estimated payable {entry['currency']} {entry['amount']:.2f}"
+        )
+    return "\n".join(lines)
+
+
 async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures: int):
     settings = _alert_settings
     if not settings["enabled"]:
@@ -398,6 +433,7 @@ async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures
     down_key = f"site:{site_id}:down"
     if settings["notify_website_down"]:
         if result.get("up"):
+            billing_details = _website_billing_details(site_id)
             await _transition_fleet_alert(
                 down_key,
                 False,
@@ -406,9 +442,11 @@ async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures
                 entity="Website",
                 message=f"Website {site_name} is responding again ({site['url']})",
                 notify=settings["notify_recovery"],
+                details=billing_details,
             )
         elif consecutive_failures >= settings["website_down_checks"]:
             reason = result.get("error") or f"HTTP {result.get('status_code') or 'check failed'}"
+            billing_details = _website_billing_details(site_id)
             await _transition_fleet_alert(
                 down_key,
                 True,
@@ -416,6 +454,7 @@ async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures
                 source=site_name,
                 entity="Website",
                 message=f"Website {site_name} is down after {consecutive_failures} failed checks: {reason}",
+                details=billing_details,
             )
 
     tls = result.get("tls")
@@ -558,17 +597,28 @@ async def website_check_loop():
             async with semaphore:
                 result = await check_public_url(site["url"])
                 previous = site.get("check") or {}
+                checked_at = datetime.now(timezone.utc)
                 if result.get("up"):
                     failures = 0
-                elif not previous.get("up"):
+                    first_failure_at = None
+                elif previous.get("up") is False:
                     failures = int(previous.get("consecutive_failures") or 1) + 1
+                    first_failure_at = previous.get("first_failure_at") or previous.get("checked_at")
                 else:
                     failures = 1
+                    first_failure_at = checked_at.isoformat()
                 result["consecutive_failures"] = failures
+                result["checked_at"] = checked_at.isoformat()
+                result["first_failure_at"] = first_failure_at
                 return site, result
 
         for site, result in await asyncio.gather(*(check(site) for site in sites)):
             file_store.record_site_check(site["id"], result)
+            file_store.record_billing_check(
+                site["id"],
+                result,
+                _alert_settings["website_down_checks"],
+            )
             await evaluate_website_alerts(site, result, result["consecutive_failures"])
         await asyncio.sleep(60)
 
@@ -589,12 +639,25 @@ async def _check_domain_renewal_locked(domain: dict):
     except DomainMonitorError as exc:
         file_store.record_domain_check(domain_id, error=str(exc))
         logger.warning("Domain expiry check failed for %s: %s", domain["domain"], exc)
+        resources = await lookup_domain_resources(
+            domain["domain"],
+            registrar=domain["registrar"],
+        )
+        current = file_store.record_domain_resources(domain_id, resources)
+        if current:
+            await _check_domain_subscription_reminders(current)
         return
 
     expiry_text = expiry.isoformat()
     current = file_store.record_domain_check(domain_id, expiry_date=expiry_text)
     if not current:
         return
+    resources = await lookup_domain_resources(
+        domain["domain"],
+        registrar=domain["registrar"],
+    )
+    current = file_store.record_domain_resources(domain_id, resources) or current
+    await _check_domain_subscription_reminders(current)
     days_remaining = (expiry - datetime.now(timezone.utc).date()).days
     if (
         days_remaining > current["remind_days_before"]
@@ -629,6 +692,87 @@ async def _check_domain_renewal_locked(domain: dict):
         logger.warning("Could not send renewal reminder for %s: %s", domain["domain"], error)
         return
     file_store.mark_domain_notified(domain_id, expiry_text)
+
+
+async def _check_domain_subscription_reminders(domain: dict):
+    threshold = domain["remind_days_before"]
+    recipients = _alert_settings.get("recipients") or []
+    for subscription in domain.get("subscriptions", []):
+        expiry_text = subscription.get("expiry_date")
+        if expiry_text == domain.get("expiry_date"):
+            continue
+        try:
+            expiry = date.fromisoformat(expiry_text)
+        except (TypeError, ValueError):
+            continue
+        days_remaining = (expiry - datetime.now(timezone.utc).date()).days
+        if (
+            days_remaining > threshold
+            or subscription.get("last_notified_expiry") == expiry_text
+        ):
+            continue
+        if not smtp_configured():
+            file_store.record_domain_subscription_notification_error(
+                domain["id"],
+                subscription["id"],
+                "SMTP is not configured on the dashboard server",
+            )
+            continue
+        if not _alert_settings.get("enabled"):
+            file_store.record_domain_subscription_notification_error(
+                domain["id"],
+                subscription["id"],
+                "Email alerts are disabled",
+            )
+            continue
+        if not recipients:
+            file_store.record_domain_subscription_notification_error(
+                domain["id"],
+                subscription["id"],
+                "No alert recipients are configured",
+            )
+            continue
+
+        timing = (
+            f"expired {abs(days_remaining)} days ago"
+            if days_remaining < 0
+            else "expires today"
+            if days_remaining == 0
+            else f"expires in {days_remaining} days"
+        )
+        subject = f"Subscription renewal reminder: {subscription['name']} {timing}"
+        body = (
+            f"Renewal reminder for {subscription['name']} associated with "
+            f"{domain['domain']}.\n\n"
+            f"Registrar: {domain['registrar']}\n"
+            f"Expiry date: {expiry_text}\n"
+            f"Status: {timing}\n"
+            f"Reminder threshold: {threshold} days before expiry\n"
+        )
+        failures = []
+        for recipient in recipients:
+            try:
+                await asyncio.to_thread(send_email, recipient, subject, body)
+            except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+                logger.warning(
+                    "Subscription reminder email failed for %s (%s): %s",
+                    domain["domain"],
+                    subscription["name"],
+                    exc,
+                )
+                failures.append(str(exc)[:200] or exc.__class__.__name__)
+        if failures:
+            file_store.record_domain_subscription_notification_error(
+                domain["id"],
+                subscription["id"],
+                "; ".join(failures),
+            )
+        else:
+            file_store.mark_domain_subscription_notified(
+                domain["id"],
+                subscription["id"],
+                expiry_text,
+            )
 
 
 async def domain_renewal_loop():
@@ -978,6 +1122,13 @@ async def list_domains():
             domain["days_remaining"] = (date.fromisoformat(expiry_text) - today).days if expiry_text else None
         except ValueError:
             domain["days_remaining"] = None
+        for subscription in domain.get("subscriptions", []):
+            try:
+                subscription["days_remaining"] = (
+                    date.fromisoformat(subscription["expiry_date"]) - today
+                ).days
+            except (KeyError, TypeError, ValueError):
+                subscription["days_remaining"] = None
         result.append(domain)
     return result
 
@@ -1058,6 +1209,60 @@ async def remove_site(site_id: str):
         raise HTTPException(400, "Invalid website ID")
     if not file_store.delete_site(site_id):
         raise HTTPException(404, "Website not found")
+    return {"ok": True}
+
+
+@app.get("/api/billing")
+async def list_website_billing():
+    return file_store.billing_entries()
+
+
+@app.post("/api/billing")
+async def create_website_billing(body: WebsiteBillingCreate):
+    site = next((row for row in file_store.sites() if row["id"] == body.site_id), None)
+    if site is None:
+        raise HTTPException(404, "Monitored website not found")
+    try:
+        return file_store.create_billing_entry(
+            site,
+            body.starts_at.isoformat(),
+            body.ends_at.isoformat() if body.ends_at else None,
+            body.hourly_rate,
+            body.currency,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/billing/{entry_id}/backfill")
+async def backfill_website_billing(entry_id: str, body: WebsiteBillingBackfill):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    try:
+        entry = file_store.add_billing_backfill(entry_id, body.live_hours, body.downtime_hours)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Billing entry not found")
+    return entry
+
+
+@app.post("/api/billing/{entry_id}/stop")
+async def stop_website_billing(entry_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    entry = file_store.stop_billing_entry(entry_id)
+    if entry is None:
+        raise HTTPException(404, "Billing entry not found")
+    return entry
+
+
+@app.delete("/api/billing/{entry_id}")
+async def remove_website_billing(entry_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    if not file_store.delete_billing_entry(entry_id):
+        raise HTTPException(404, "Billing entry not found")
     return {"ok": True}
 
 
@@ -1290,6 +1495,10 @@ class AlertSettings(BaseModel):
     tls_expiry_days: int = Field(30, ge=1, le=365)
 
 
+class AlertTestRequest(BaseModel):
+    recipients: list[str] | None = None
+
+
 @app.get("/api/alerts/settings")
 async def get_alert_settings():
     return {**_alert_settings, "smtp_configured": smtp_configured()}
@@ -1308,23 +1517,30 @@ async def update_alert_settings(settings: AlertSettings):
 
 
 @app.post("/api/alerts/test")
-async def test_alert():
+async def test_alert(body: AlertTestRequest | None = None):
     if not smtp_configured():
         raise HTTPException(503, "SMTP is not configured on the dashboard server")
-    recipients = _alert_settings.get("recipients") or []
+    raw_recipients = (
+        body.recipients
+        if body is not None and body.recipients is not None
+        else _alert_settings.get("recipients") or []
+    )
+    try:
+        recipients = list(dict.fromkeys(validate_email(value) for value in raw_recipients if value.strip()))
+    except DomainMonitorError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not recipients:
         raise HTTPException(400, "Add at least one recipient email before sending a test")
     sent_to = []
     try:
         for recipient in recipients:
-            address = validate_email(recipient)
             await asyncio.to_thread(
                 send_email,
-                address,
+                recipient,
                 "Infrastructure monitor SMTP test",
                 "This is a test email from the Expedite International monitoring dashboard.",
             )
-            sent_to.append(address)
+            sent_to.append(recipient)
     except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
         logger.warning("SMTP test failed: %s", exc)
         raise HTTPException(502, f"Could not send test email: {str(exc)[:200]}") from exc
@@ -1337,9 +1553,11 @@ async def settings():
     try:
         api_configured = expiry_api_config() is not None
         api_registrars = configured_expiry_api_registrars()
+        api_capabilities = configured_registrar_apis()
     except DomainMonitorError as exc:
         api_configured = False
         api_registrars = []
+        api_capabilities = {}
         api_error = str(exc)
     return {
         "self_container": "Local Docker Engine",
@@ -1347,6 +1565,7 @@ async def settings():
         "agent_enabled": True,
         "domain_expiry_api_configured": api_configured,
         "domain_expiry_api_registrars": api_registrars,
+        "registrar_api_capabilities": api_capabilities,
         "domain_expiry_api_error": api_error,
         "smtp_configured": smtp_configured(),
     }

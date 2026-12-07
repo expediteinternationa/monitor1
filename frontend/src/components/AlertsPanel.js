@@ -31,7 +31,11 @@ export function AlertsPanel() {
   }
   async function test() {
     setBusy(true); setError(""); setMessage("");
-    try { const { data } = await api.post("/alerts/test"); setMessage(`Test alert sent to ${(data.sent_to || []).join(", ")}.`); }
+    try {
+      const currentRecipients = recipients.split(",").map((value) => value.trim()).filter(Boolean);
+      const { data } = await api.post("/alerts/test", { recipients: currentRecipients });
+      setMessage(`Test alert sent to ${(data.sent_to || []).join(", ")}.`);
+    }
     catch (e) { setError(e.response?.data?.detail || "Test alert could not be sent."); }
     finally { setBusy(false); }
   }
@@ -67,7 +71,7 @@ export function AlertsPanel() {
     <section className="panel overflow-hidden"><div className="border-b border-[#232834] px-5 py-4"><h2 className="font-display text-xl font-semibold text-slate-100">Recent alert activity</h2><p className="mt-1 text-xs text-slate-500">Most recent events from monitored hosts</p></div>
       <div className="max-h-[560px] overflow-auto divide-y divide-[#1a1f29]">{alerts.map((alert) => {
         const recovered = /recovered/i.test(alert.type || "");
-        return <article key={alert.id} className="flex items-start justify-between gap-4 px-5 py-4"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${recovered ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700" : "border-rose-500/25 bg-rose-500/10 text-rose-700"}`}>{recovered ? "Recovered" : "Alert"}</span><p className="text-sm text-slate-200">{alert.message}</p></div><p className="mt-1 text-xs text-slate-500">{alert.container || alert.host || "Host"} · {alert.source}</p><p className="mt-1 font-mono text-[10px] text-slate-600">{alert.ts ? new Date(alert.ts).toLocaleString() : ""}</p>{alert.error && <p className="mt-1 text-xs text-rose-400">{alert.error}</p>}</div><span className={`shrink-0 rounded-full border px-2 py-1 text-[10px] ${alert.emailed ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700" : "border-rose-500/25 bg-rose-500/10 text-rose-700"}`}>{alert.emailed ? "Sent" : "Not sent"}</span></article>;
+        return <article key={alert.id} className="flex items-start justify-between gap-4 px-5 py-4"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${recovered ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700" : "border-rose-500/25 bg-rose-500/10 text-rose-700"}`}>{recovered ? "Recovered" : "Alert"}</span><p className="text-sm text-slate-200">{alert.message}</p></div><p className="mt-1 text-xs text-slate-500">{alert.container || alert.host || "Host"} · {alert.source}</p><p className="mt-1 font-mono text-[10px] text-slate-600">{alert.ts ? new Date(alert.ts).toLocaleString() : ""}</p>{alert.details && <p className="mt-2 whitespace-pre-line text-xs leading-5 text-cyan-200/80">{alert.details}</p>}{alert.error && <p className="mt-1 text-xs text-rose-400">{alert.error}</p>}</div><span className={`shrink-0 rounded-full border px-2 py-1 text-[10px] ${alert.emailed ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700" : "border-rose-500/25 bg-rose-500/10 text-rose-700"}`}>{alert.emailed ? "Sent" : "Not sent"}</span></article>;
       })}
         {!alerts.length && <p className="px-5 py-12 text-center text-sm text-slate-500">No alert events have been recorded.</p>}</div>
     </section>

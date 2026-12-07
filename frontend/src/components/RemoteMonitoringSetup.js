@@ -274,13 +274,14 @@ export function RemoteMonitoringSetup() {
     </div>
     <div className="border-t border-[#232834] pt-5">
       <div className="flex items-center gap-2"><BellRing size={16} className="text-cyan-300" /><h3 className="font-display text-lg font-semibold text-slate-100">Domain renewal reminders</h3></div>
-      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor registered website or mail domains. Expiry dates are read daily from the registrar’s configured JSON API. Each reminder goes to that domain’s client email; the default lead time is 15 days.</p>
+      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor domain expiry, DNS records, nameservers, and linked subscription renewals using each registrar’s configured HTTPS JSON APIs. Domain expiry reminders go to the client email; linked product subscription alerts go to the recipients configured under Alerts when email alerts are enabled.</p>
       {!settings.domain_expiry_api_configured && <p role="status" className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900">
-        Registrar API is not configured. Set <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code> in the server <code>.env</code>, then restart the app. {settings.domain_expiry_api_error || "Each provider needs an HTTPS URL template, expiry JSON path, and optional authentication."}
+        Registrar API is not configured. Set <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code> in the server <code>.env</code>, then restart the app. {settings.domain_expiry_api_error || "Each provider needs an HTTPS expiry API URL and JSON field mapping; DNS, nameserver, and subscription APIs are optional."}
       </p>}
       {!settings.smtp_configured && <p role="status" className="mt-2 flex items-center gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900"><Mail size={14} />SMTP is not configured. Expiry dates can be checked, but reminder emails will not send until SMTP is configured in the server environment.</p>}
       {settings.domain_expiry_api_registrars && settings.domain_expiry_api_registrars.length > 0 && <p className="mt-2 text-[10px] leading-5 text-slate-500">Configured registrar APIs: {settings.domain_expiry_api_registrars.join(", ")}.</p>}
-      <p className="mt-2 text-[10px] leading-5 text-slate-500">Configure one API profile per registrar in <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code>; the registrar entered for each domain must match a profile name. If no provider profiles are configured, the legacy single-provider configuration applies to any registrar. Keep API credentials in the server <code>.env</code>; they are not stored with domains or shown here.</p>
+      <p className="mt-2 text-[10px] leading-5 text-slate-500">Configure one profile per registrar in <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code>; the registrar entered for each domain must match a profile name. Profiles map HTTPS GET endpoints and JSON field paths, so providers with different API formats can be configured independently. Keep credentials only in the server <code>.env</code>; they are not stored with domains or shown here.</p>
+      {settings.registrar_api_capabilities && Object.keys(settings.registrar_api_capabilities).length > 0 && <p className="mt-2 text-[10px] leading-5 text-slate-500">Configured API capabilities: {Object.entries(settings.registrar_api_capabilities).map(([name, capabilities]) => `${name} (${capabilities.join(", ")})`).join("; ")}.</p>}
       <form onSubmit={addDomain} className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
         <input value={domainName} onChange={(event) => setDomainName(event.target.value)} required maxLength={253} placeholder="Registered domain, e.g. example.com" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-cyan-500/50" />
         <input value={registrarName} onChange={(event) => setRegistrarName(event.target.value)} required maxLength={100} placeholder="Registrar, e.g. GoDaddy or Cloudflare" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" />
@@ -306,6 +307,7 @@ export function RemoteMonitoringSetup() {
               {domain.last_checked_at && <p className="mt-1 text-[10px] text-slate-600">Last checked {new Date(domain.last_checked_at).toLocaleString()}</p>}
               {domain.notification_error && <p role="alert" className="mt-1 text-[10px] text-amber-300">Reminder email not sent: {domain.notification_error}</p>}
               {domain.last_notified_expiry === domain.expiry_date && <p className="mt-1 text-[10px] text-emerald-300">Reminder sent for this expiry date</p>}
+              {domain.resource_errors && Object.entries(domain.resource_errors).map(([resource, errorText]) => <p key={resource} role="alert" className="mt-1 text-[10px] text-amber-300">{resource} lookup failed: {errorText}</p>)}
             </div>
             <button type="button" onClick={() => removeDomain(domain)} disabled={busy} aria-label={`Stop monitoring ${domain.domain}`} className="rounded-md p-2 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"><Trash2 size={14} /></button>
           </div>
@@ -318,6 +320,24 @@ export function RemoteMonitoringSetup() {
             </label>
             <button type="button" onClick={() => saveDomain(domain)} disabled={busy} className="flex items-center gap-1.5 rounded-md border border-[#303747] px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><Save size={13} />Save</button>
           </div>
+          {!!domain.nameservers?.length && <div className="mt-3 border-t border-[#232834] pt-3">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-slate-500">Nameservers</p>
+            <p className="mt-1 break-all font-mono text-[10px] text-slate-300">{domain.nameservers.join(", ")}</p>
+          </div>}
+          {!!domain.dns_records?.length && <div className="mt-3 border-t border-[#232834] pt-3">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-slate-500">DNS records</p>
+            <div className="mt-1 space-y-1">{domain.dns_records.map((record, index) => <p key={`${record.type || "record"}-${record.name || index}-${index}`} className="break-all font-mono text-[10px] text-slate-400">
+              {record.type || "Record"} · {record.name || "@"} → {record.value || "—"}{record.ttl != null ? ` · TTL ${record.ttl}` : ""}
+            </p>)}</div>
+          </div>}
+          {!!domain.subscriptions?.length && <div className="mt-3 border-t border-[#232834] pt-3">
+            <p className="text-[10px] font-medium uppercase tracking-wide text-slate-500">Linked subscriptions</p>
+            <div className="mt-1 space-y-2">{domain.subscriptions.map((subscription) => <div key={subscription.id}>
+              <p className="text-[10px] text-slate-300">{subscription.name} · expires {subscription.expiry_date} · {subscription.days_remaining == null ? "date unavailable" : subscription.days_remaining < 0 ? `expired ${Math.abs(subscription.days_remaining)} days ago` : `${subscription.days_remaining} days remaining`}</p>
+              {subscription.notification_error && <p role="alert" className="mt-0.5 text-[10px] text-amber-300">Subscription alert not sent: {subscription.notification_error}</p>}
+              {subscription.last_notified_expiry === subscription.expiry_date && <p className="mt-0.5 text-[10px] text-emerald-300">Renewal alert sent for this expiry date</p>}
+            </div>)}</div>
+          </div>}
         </article>;
       })}</div>}
     </div>

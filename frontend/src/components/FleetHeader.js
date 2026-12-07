@@ -1,4 +1,4 @@
-import { Activity, Bell, Boxes, ChartNoAxesCombined, LayoutDashboard, RefreshCw, Server, Terminal } from "lucide-react";
+import { Activity, Bell, Boxes, ChartNoAxesCombined, LayoutDashboard, Receipt, RefreshCw, Server, Terminal } from "lucide-react";
 
 const tabs = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
@@ -6,6 +6,7 @@ const tabs = [
   { id: "containers", label: "Containers", icon: Boxes },
   { id: "traffic", label: "Traffic", icon: ChartNoAxesCombined },
   { id: "alerts", label: "Alerts", icon: Bell },
+  { id: "billing", label: "Website billing", icon: Receipt },
   { id: "setup", label: "Setup", icon: Terminal },
 ];
 

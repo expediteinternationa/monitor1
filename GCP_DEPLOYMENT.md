@@ -128,29 +128,68 @@ generates at most one reminder email per configured recipient.
 
 Registrar APIs are configured per provider in `DOMAIN_EXPIRY_PROVIDERS_JSON`.
 When adding a domain in Setup, enter the matching provider name in the Registrar
-field (case and punctuation are ignored). Each profile must contain an HTTPS
-`url_template` with `{domain}`, a dotted JSON `date_path` returning an
-ISO-formatted expiry date, and optional `auth_header`/`auth_value` fields.
-The application selects the profile using the saved registrar for that domain.
+field (case and punctuation are ignored). Provider profiles support HTTPS GET
+endpoints with configurable authentication headers and dotted JSON field paths.
+Domain expiry can come from a direct response or a list endpoint with
+`items_path`, `match_path`, and optional `filter_path`/`filter_value`.
+Optional `dns` and `nameservers` endpoints map DNS records and nameserver lists.
+An optional `subscriptions` endpoint maps linked product renewals; matching
+labels may be the domain itself or an email address at that domain. Subscription
+reminders use the domain's configured lead time and the global alert recipients;
+enable email alerts in the Alerts tab to send them.
 
-For example, the following one-line value configures both GoDaddy and
-Cloudflare:
+The GoDaddy API response shown for the account can be configured like this:
 
 ```dotenv
-DOMAIN_EXPIRY_PROVIDERS_JSON='{"GoDaddy":{"url_template":"https://api.godaddy.com/v1/domains/{domain}","date_path":"expires","auth_header":"Authorization","auth_value":"sso-key YOUR_GODADDY_KEY:YOUR_GODADDY_SECRET"},"Cloudflare":{"url_template":"https://api.cloudflare.com/client/v4/accounts/YOUR_CLOUDFLARE_ACCOUNT_ID/registrar/registrations/{domain}","date_path":"result.expires_at","auth_header":"Authorization","auth_value":"Bearer YOUR_CLOUDFLARE_API_TOKEN"}}'
+DOMAIN_EXPIRY_PROVIDERS_JSON='{"GoDaddy":{"auth_header":"Authorization","auth_value":"sso-key YOUR_GODADDY_KEY:YOUR_GODADDY_SECRET","expiry":{"url_template":"https://api.godaddy.com/v1/subscriptions","items_path":"subscriptions","match_path":"label","match_mode":"exact","filter_path":"product.namespace","filter_value":"domain","date_path":"expiresAt","status_path":"status","ignored_statuses":["FREEMIUM"]},"subscriptions":{"url_template":"https://api.godaddy.com/v1/subscriptions","items_path":"subscriptions","match_path":"label","match_mode":"domain_or_email","date_path":"expiresAt","id_path":"subscriptionId","name_path":"product.label","status_path":"status","ignored_statuses":["FREEMIUM"]},"dns":{"url_template":"https://api.godaddy.com/v1/domains/{domain}/records","fields":{"type":"type","name":"name","value":"data","ttl":"ttl"}},"nameservers":{"url_template":"https://api.godaddy.com/v1/domains/{domain}","path":"nameServers"}}}'
 ```
 
-Cloudflare's account ID is part of its registration endpoint, and the expiry
-field is `result.expires_at`. Use its current registration API rather than the
-deprecated Registrar domains-list endpoint. Other providers can be added as
-profile keys if their API uses HTTPS GET, a domain URL placeholder, a JSON
-expiry field, and a single optional authentication header. APIs requiring a
-different request/signing format need a provider adapter.
+The profile above reads the domain registration's subscription row, excludes
+GoDaddy's `FREEMIUM` products, lists DNS and nameservers, and finds linked paid
+subscriptions whose labels are either the domain or a mailbox at that domain.
+Other providers can use different HTTPS GET URLs, authentication headers, JSON
+paths, and list filters in their own profile. APIs requiring OAuth token
+refresh, request signing, POST bodies, pagination, or non-JSON responses need
+a provider adapter; they cannot be expressed as a simple environment profile.
+
+For domains registered with Cloudflare, the current Registrar API read endpoint
+and Cloudflare DNS/zone endpoints can be configured with a token. Grant the
+token Registrar read access for the account plus Zone read and DNS read access
+for the relevant zones. Map every monitored Cloudflare domain to its zone ID:
+
+```dotenv
+DOMAIN_EXPIRY_PROVIDERS_JSON='{"Cloudflare":{"auth_header":"Authorization","auth_value":"Bearer YOUR_CLOUDFLARE_API_TOKEN","zone_id_by_domain":{"example.com":"YOUR_CLOUDFLARE_ZONE_ID"},"expiry":{"url_template":"https://api.cloudflare.com/client/v4/accounts/YOUR_CLOUDFLARE_ACCOUNT_ID/registrar/registrations/{domain}","date_path":"result.expires_at"},"dns":{"url_template":"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records","items_path":"result","fields":{"type":"type","name":"name","value":"content","ttl":"ttl"}},"nameservers":{"url_template":"https://api.cloudflare.com/client/v4/zones/{zone_id}","path":"result.name_servers"}}}'
+```
+
+Replace the example domain, zone ID, account ID, and token. Add additional
+domain-to-zone pairs to `zone_id_by_domain`. If using both GoDaddy and
+Cloudflare, combine both provider objects inside the same JSON object; do not
+set the environment variable twice. This Cloudflare registrar profile is for
+domains registered with Cloudflare. The existing domain form selects one
+registrar profile for expiry and its associated resources.
 
 Keep all API keys and tokens only in the VM's private `.env`; do not commit
 them. Legacy `DOMAIN_EXPIRY_API_*` variables remain supported as a single shared
 provider configuration for existing deployments. For environment-only changes,
 run `docker compose up -d`; rebuild after deploying code changes.
+
+## Website billing
+
+Add monitored websites in Setup, then create a billing record in Website
+billing by selecting the monitored site, setting the billing start time and
+optional end time, and entering the hourly rate and currency (INR, USD, EUR,
+GBP, AUD, CAD, or SGD). An empty end time means billing is ongoing. The estimate
+is monitored live hours multiplied by the hourly rate; downtime is tracked but
+not charged. A website is marked down after the configured failed-check
+threshold, with downtime measured from its first failed check.
+
+If the dashboard host was unavailable, the gap is left unclassified rather than
+assumed live or down. After monitoring resumes, use Add previous time on the
+billing record to add prior live and downtime hours. These values are additive.
+Website-down and recovery emails include the current live time, downtime, and
+estimated payable amount for matching billing records. Monitoring checks run
+about once per minute, so reported totals are estimates rather than invoice
+records.
 
 Configure outbound email with `SMTP_HOST`, `SMTP_PORT`, and
 `SMTP_PASSWORD`; use `SMTP_USER` for the login and `SMTP_FROM` for the sender
@@ -161,6 +200,9 @@ Configure outbound email with `SMTP_HOST`, `SMTP_PORT`, and
 credentials only in the VM's private `.env`; do not commit them.
 Without API settings, domains cannot be checked; without SMTP settings, expiry
 dates can be displayed but reminder emails cannot be delivered.
+The Send test action uses the recipient address currently typed in the Alerts
+form, even before alert settings are saved. The "Enable email alerts" switch
+controls event notifications and does not prevent an SMTP test.
 
 Before enabling production container controls, rotate the dashboard password:
 a previous version of `.env` was committed to Git. Keep the replacement only
