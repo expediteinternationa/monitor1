@@ -163,7 +163,60 @@ _default_alert_settings = {
     "tls_expiry_days": 30,
     "smtp_configured": False,
 }
-_alert_settings = file_store.load_alert_settings(_default_alert_settings)
+_loaded_alert_settings = file_store.load_alert_settings(_default_alert_settings)
+_alert_settings = {
+    key: _loaded_alert_settings.get(key, value)
+    for key, value in _default_alert_settings.items()
+}
+_stored_alert_profiles = _loaded_alert_settings.get("profiles")
+_alert_profiles = []
+if isinstance(_stored_alert_profiles, list):
+    _alert_profiles = [
+        {**_default_alert_settings, **profile}
+        for profile in _stored_alert_profiles
+        if isinstance(profile, dict) and profile.get("id") and profile.get("number")
+    ]
+elif _loaded_alert_settings.get("enabled") and _loaded_alert_settings.get("recipients"):
+    legacy_profile = {
+        key: _loaded_alert_settings.get(key, value)
+        for key, value in _default_alert_settings.items()
+        if key != "smtp_configured"
+    }
+    legacy_profile.update({"id": uuid.uuid4().hex, "number": 1, "enabled": True})
+    _alert_profiles.append(legacy_profile)
+
+if _alert_profiles:
+    latest_alert_profile = max(_alert_profiles, key=lambda profile: profile["number"])
+    _alert_settings.update({
+        key: latest_alert_profile.get(key, value)
+        for key, value in _default_alert_settings.items()
+    })
+    _alert_settings["enabled"] = True
+_alert_next_profile_number = max(
+    int(_loaded_alert_settings.get("next_profile_number") or 1),
+    max((profile["number"] for profile in _alert_profiles), default=0) + 1,
+)
+
+
+def _active_alert_profiles() -> list[dict]:
+    return [profile for profile in _alert_profiles if profile.get("enabled")]
+
+
+def _persist_alert_profiles():
+    file_store.save_alert_settings({
+        "enabled": bool(_alert_profiles),
+        "profiles": _alert_profiles,
+        "next_profile_number": _alert_next_profile_number,
+    })
+
+
+def _alert_settings_response() -> dict:
+    return {
+        **_alert_settings,
+        "enabled": bool(_alert_profiles),
+        "profiles": [dict(profile) for profile in _alert_profiles],
+        "smtp_configured": smtp_configured(),
+    }
 
 
 def tracked_sessions(seconds: int):
@@ -176,6 +229,7 @@ def tracked_sessions(seconds: int):
 
 async def _record_fleet_alert(
     *,
+    profile: dict,
     state_key: str,
     alert_type: str,
     source: str,
@@ -186,7 +240,7 @@ async def _record_fleet_alert(
 ):
     emailed = False
     error = None
-    recipients = _alert_settings["recipients"]
+    recipients = profile["recipients"]
     if notify:
         if not recipients:
             error = "No recipients set"
@@ -222,6 +276,8 @@ async def _record_fleet_alert(
         "container": entity,
         "source": source,
         "key": state_key,
+        "alert_profile_id": profile["id"],
+        "alert_profile_name": f"Alert {profile['number']}",
         "message": message,
         "details": details,
         "emailed": emailed,
@@ -231,6 +287,7 @@ async def _record_fleet_alert(
 
 
 async def _transition_fleet_alert(
+    profile: dict,
     state_key: str,
     state: bool | str,
     *,
@@ -241,10 +298,12 @@ async def _transition_fleet_alert(
     notify: bool = True,
     details: str | None = None,
 ) -> bool:
-    if not _alert_settings["enabled"] or not file_store.set_alert_state(state_key, state):
+    profile_state_key = f"{profile['id']}:{state_key}"
+    if not file_store.set_alert_state(profile_state_key, state):
         return False
     await _record_fleet_alert(
-        state_key=state_key,
+        profile=profile,
+        state_key=profile_state_key,
         alert_type=alert_type,
         source=source,
         entity=entity,
@@ -253,6 +312,41 @@ async def _transition_fleet_alert(
         details=details,
     )
     return True
+
+
+async def evaluate_container_status_alerts(
+    source_id: str,
+    source_name: str,
+    previous_containers: list[dict],
+    current_containers: list[dict],
+):
+    previous = {str(container["id"]): container for container in previous_containers}
+    current = {str(container["id"]): container for container in current_containers}
+    for container_id in previous.keys() | current.keys():
+        container = current.get(container_id) or previous[container_id]
+        running = container_id in current and container.get("state") == "running"
+        name = container.get("name") or container_id
+        for profile in _active_alert_profiles():
+            if not profile["notify_stopped"]:
+                continue
+            await _transition_fleet_alert(
+                profile,
+                f"container:{source_id}:{container_id}:stopped",
+                not running,
+                alert_type="recovered" if running else "stopped",
+                source=source_name,
+                entity=f"Container {name}",
+                message=(
+                    f"Container {name} is running again on {source_name}"
+                    if running
+                    else (
+                        f"Container {name} was removed from {source_name}"
+                        if container_id not in current
+                        else f"Container {name} stopped on {source_name}"
+                    )
+                ),
+                notify=profile["notify_recovery"] if running else True,
+            )
 
 
 async def evaluate_host_metric_alert(source_id: str, source_name: str, metric: str, value: float):
@@ -267,60 +361,62 @@ async def evaluate_host_metric_alert(source_id: str, source_name: str, metric: s
     if metric == "cpu" and value > 1000:
         return
 
-    settings = _alert_settings
     notify_key, threshold_key, duration_key, label = metric_settings[metric]
-    if not settings["enabled"] or not settings[notify_key]:
-        return
     state_key = f"{source_id}:{'memory' if metric == 'mem_pct' else metric}"
-    threshold = settings[threshold_key]
-    duration = settings[duration_key]
-    recovery_threshold = max(threshold - 5, 0)
-    if value >= threshold:
-        since = datetime.now(timezone.utc) - timedelta(minutes=duration * 2, seconds=30)
-        samples = [
-            row
-            for row in file_store.records_since("host-metrics", since)
-            if row.get("key") == source_id
-            and isinstance(row.get(metric), (int, float))
-            and math.isfinite(row[metric])
-            and 0 <= row[metric] <= (100 if metric == "mem_pct" else 1000)
-        ]
-        samples.sort(key=lambda row: parse_time(row["ts"]))
-        sustained_samples = []
-        for row in reversed(samples):
-            if row[metric] < threshold:
-                break
-            sustained_samples.append(row)
-        if len(sustained_samples) < 2:
-            return
-        timestamps = sorted(parse_time(row["ts"]) for row in sustained_samples)
-        sustained = (
-            (timestamps[-1] - timestamps[0]).total_seconds() >= duration * 60
-            and all(
-                (later - earlier).total_seconds() <= 60
-                for earlier, later in zip(timestamps, timestamps[1:])
+    for profile in _active_alert_profiles():
+        if not profile[notify_key]:
+            continue
+        threshold = profile[threshold_key]
+        duration = profile[duration_key]
+        recovery_threshold = max(threshold - 5, 0)
+        if value >= threshold:
+            since = datetime.now(timezone.utc) - timedelta(minutes=duration * 2, seconds=30)
+            samples = [
+                row
+                for row in file_store.records_since("host-metrics", since)
+                if row.get("key") == source_id
+                and isinstance(row.get(metric), (int, float))
+                and math.isfinite(row[metric])
+                and 0 <= row[metric] <= (100 if metric == "mem_pct" else 1000)
+            ]
+            samples.sort(key=lambda row: parse_time(row["ts"]))
+            sustained_samples = []
+            for row in reversed(samples):
+                if row[metric] < threshold:
+                    break
+                sustained_samples.append(row)
+            if len(sustained_samples) < 2:
+                continue
+            timestamps = sorted(parse_time(row["ts"]) for row in sustained_samples)
+            sustained = (
+                (timestamps[-1] - timestamps[0]).total_seconds() >= duration * 60
+                and all(
+                    (later - earlier).total_seconds() <= 60
+                    for earlier, later in zip(timestamps, timestamps[1:])
+                )
             )
-        )
-        if not sustained:
-            return
-        await _transition_fleet_alert(
-            state_key,
-            True,
-            alert_type="memory" if metric == "mem_pct" else "cpu",
-            source=source_name,
-            entity=f"VM {label}",
-            message=f"VM {label.lower()} at {value:.1f}% (threshold {threshold:g}%) for {duration} min on {source_name}",
-        )
-    elif value <= recovery_threshold:
-        await _transition_fleet_alert(
-            state_key,
-            False,
-            alert_type="memory_recovered" if metric == "mem_pct" else "cpu_recovered",
-            source=source_name,
-            entity=f"VM {label}",
-            message=f"VM {label.lower()} recovered to {value:.1f}% on {source_name}",
-            notify=settings["notify_recovery"],
-        )
+            if not sustained:
+                continue
+            await _transition_fleet_alert(
+                profile,
+                state_key,
+                True,
+                alert_type="memory" if metric == "mem_pct" else "cpu",
+                source=source_name,
+                entity=f"VM {label}",
+                message=f"VM {label.lower()} at {value:.1f}% (threshold {threshold:g}%) for {duration} min on {source_name}",
+            )
+        elif value <= recovery_threshold:
+            await _transition_fleet_alert(
+                profile,
+                state_key,
+                False,
+                alert_type="memory_recovered" if metric == "mem_pct" else "cpu_recovered",
+                source=source_name,
+                entity=f"VM {label}",
+                message=f"VM {label.lower()} recovered to {value:.1f}% on {source_name}",
+                notify=profile["notify_recovery"],
+            )
 
 
 async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: float):
@@ -328,16 +424,11 @@ async def evaluate_host_memory_alert(source_id: str, source_name: str, mem_pct: 
 
 
 async def evaluate_fleet_source_status():
-    settings = _alert_settings
-    if not settings["enabled"]:
-        return
-    monitor_sources = settings["notify_source_offline"]
-    monitor_agent_vms = settings["notify_vm_offline"]
-    if not monitor_sources and not monitor_agent_vms:
+    profiles = _active_alert_profiles()
+    if not profiles:
         return
 
     now = datetime.now(timezone.utc)
-    offline_after = timedelta(minutes=settings["source_offline_minutes"])
     docker_name = _snapshot["host"].get("hostname") or "Local Docker Engine"
     sources = [{
         "id": SOURCE_ID,
@@ -353,71 +444,79 @@ async def evaluate_fleet_source_status():
             "agent": True,
         })
 
-    for source in sources:
-        try:
-            last_seen = (
-                source["last_seen"]
-                if isinstance(source["last_seen"], datetime)
-                else parse_time(source["last_seen"])
-            )
-        except (TypeError, ValueError):
-            logger.warning("Skipping offline alert for %s with invalid last-seen timestamp", source["name"])
+    for profile in profiles:
+        monitor_sources = profile["notify_source_offline"]
+        monitor_agent_vms = profile["notify_vm_offline"]
+        if not monitor_sources and not monitor_agent_vms:
             continue
-        state_key = f"source:{source['id']}:offline"
-        offline_seconds = max(0, int((now - last_seen).total_seconds()))
-        offline = now - last_seen >= offline_after
-        if monitor_sources:
-            await _transition_fleet_alert(
-                state_key,
-                offline,
-                alert_type="source_offline" if offline else "source_recovered",
-                source=source["name"],
-                entity="Fleet source",
-                message=(
-                    f"Fleet source {source['name']} has been offline for {offline_seconds} seconds"
-                    if offline
-                    else f"Fleet source {source['name']} is online again"
-                ),
-                notify=settings["notify_recovery"] if not offline else True,
-            )
-        if source["agent"] and monitor_agent_vms:
-            await _transition_fleet_alert(
-                f"agent-vm:{source['id']}:offline",
-                offline,
-                alert_type="vm_offline" if offline else "vm_recovered",
-                source=source["name"],
-                entity="Virtual machine (agent heartbeat)",
-                message=(
-                    f"Virtual machine {source['name']} has stopped reporting for {offline_seconds} seconds"
-                    if offline
-                    else f"Virtual machine {source['name']} is reporting again"
-                ),
-                notify=settings["notify_recovery"] if not offline else True,
-            )
+        offline_after = timedelta(minutes=profile["source_offline_minutes"])
+        for source in sources:
+            try:
+                last_seen = (
+                    source["last_seen"]
+                    if isinstance(source["last_seen"], datetime)
+                    else parse_time(source["last_seen"])
+                )
+            except (TypeError, ValueError):
+                logger.warning("Skipping offline alert for %s with invalid last-seen timestamp", source["name"])
+                continue
+            offline_seconds = max(0, int((now - last_seen).total_seconds()))
+            offline = now - last_seen >= offline_after
+            if monitor_sources:
+                await _transition_fleet_alert(
+                    profile,
+                    f"source:{source['id']}:offline",
+                    offline,
+                    alert_type="source_offline" if offline else "source_recovered",
+                    source=source["name"],
+                    entity="Fleet source",
+                    message=(
+                        f"Fleet source {source['name']} has been offline for {offline_seconds} seconds"
+                        if offline
+                        else f"Fleet source {source['name']} is online again"
+                    ),
+                    notify=profile["notify_recovery"] if not offline else True,
+                )
+            if source["agent"] and monitor_agent_vms:
+                await _transition_fleet_alert(
+                    profile,
+                    f"agent-vm:{source['id']}:offline",
+                    offline,
+                    alert_type="vm_offline" if offline else "vm_recovered",
+                    source=source["name"],
+                    entity="Virtual machine (agent heartbeat)",
+                    message=(
+                        f"Virtual machine {source['name']} has stopped reporting for {offline_seconds} seconds"
+                        if offline
+                        else f"Virtual machine {source['name']} is reporting again"
+                    ),
+                    notify=profile["notify_recovery"] if not offline else True,
+                )
 
 
 async def evaluate_gcp_vm_status(instances: list[dict]):
-    settings = _alert_settings
-    if not settings["enabled"] or not settings["notify_vm_offline"]:
-        return
-    for instance in instances:
-        name = instance.get("name") or instance.get("id") or "Unknown VM"
-        state_key = f"gcp-vm:{instance.get('id', name)}:offline"
-        status = str(instance.get("status") or "UNKNOWN").upper()
-        offline = status != "RUNNING"
-        await _transition_fleet_alert(
-            state_key,
-            offline,
-            alert_type="vm_offline" if offline else "vm_recovered",
-            source=name,
-            entity="GCP virtual machine",
-            message=(
-                f"GCP virtual machine {name} is {status}"
-                if offline
-                else f"GCP virtual machine {name} is running again"
-            ),
-            notify=settings["notify_recovery"] if not offline else True,
-        )
+    for profile in _active_alert_profiles():
+        if not profile["notify_vm_offline"]:
+            continue
+        for instance in instances:
+            name = instance.get("name") or instance.get("id") or "Unknown VM"
+            state_key = f"gcp-vm:{instance.get('id', name)}:offline"
+            status = str(instance.get("status") or "UNKNOWN").upper()
+            offline = status != "RUNNING"
+            await _transition_fleet_alert(
+                profile,
+                state_key,
+                offline,
+                alert_type="vm_offline" if offline else "vm_recovered",
+                source=name,
+                entity="GCP virtual machine",
+                message=(
+                    f"GCP virtual machine {name} is {status}"
+                    if offline
+                    else f"GCP virtual machine {name} is running again"
+                ),
+                notify=profile["notify_recovery"] if not offline else True,
+            )
 
 
 async def fleet_source_alert_loop():
@@ -429,7 +528,7 @@ async def fleet_source_alert_loop():
 async def gcp_vm_alert_loop():
     project_id = os.environ.get("GCP_PROJECT_ID") or None
     while True:
-        if _alert_settings["enabled"] and _alert_settings["notify_vm_offline"]:
+        if any(profile["notify_vm_offline"] for profile in _active_alert_profiles()):
             try:
                 inventory = await list_gcp_instances(project_id)
             except GcpInventoryError as exc:
@@ -454,69 +553,70 @@ def _website_billing_details(site_id: str) -> str | None:
 
 
 async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures: int):
-    settings = _alert_settings
-    if not settings["enabled"]:
-        return
-
     site_id = site["id"]
     site_name = site["name"]
     down_key = f"site:{site_id}:down"
-    if settings["notify_website_down"]:
-        if result.get("up"):
-            billing_details = _website_billing_details(site_id)
-            await _transition_fleet_alert(
-                down_key,
-                False,
-                alert_type="website_recovered",
-                source=site_name,
-                entity="Website",
-                message=f"Website {site_name} is responding again ({site['url']})",
-                notify=settings["notify_recovery"],
-                details=billing_details,
-            )
-        elif consecutive_failures >= settings["website_down_checks"]:
-            reason = result.get("error") or f"HTTP {result.get('status_code') or 'check failed'}"
-            billing_details = _website_billing_details(site_id)
-            await _transition_fleet_alert(
-                down_key,
-                True,
-                alert_type="website_down",
-                source=site_name,
-                entity="Website",
-                message=f"Website {site_name} is down after {consecutive_failures} failed checks: {reason}",
-                details=billing_details,
-            )
-
     tls = result.get("tls")
-    if not settings["notify_tls_expiry"] or not isinstance(tls, dict):
-        return
-    days_remaining = tls.get("days_remaining")
-    expires_at = tls.get("expires_at")
-    if not isinstance(days_remaining, (int, float)) or not isinstance(expires_at, str) or not expires_at:
-        return
-    tls_key = f"site:{site_id}:tls-expiry"
-    if days_remaining <= settings["tls_expiry_days"]:
-        await _transition_fleet_alert(
-            tls_key,
-            expires_at,
-            alert_type="tls_expiry",
-            source=site_name,
-            entity="TLS certificate",
-            message=(
-                f"TLS certificate for {site_name} expires in {int(days_remaining)} days "
-                f"({expires_at})"
-            ),
-        )
-    else:
-        await _transition_fleet_alert(
-            tls_key,
-            False,
-            alert_type="tls_recovered",
-            source=site_name,
-            entity="TLS certificate",
-            message=f"TLS certificate for {site_name} is renewed; {int(days_remaining)} days remain",
-            notify=settings["notify_recovery"],
-        )
+    for profile in _active_alert_profiles():
+        if profile["notify_website_down"]:
+            if result.get("up"):
+                billing_details = _website_billing_details(site_id)
+                await _transition_fleet_alert(
+                    profile,
+                    down_key,
+                    False,
+                    alert_type="website_recovered",
+                    source=site_name,
+                    entity="Website",
+                    message=f"Website {site_name} is responding again ({site['url']})",
+                    notify=profile["notify_recovery"],
+                    details=billing_details,
+                )
+            elif consecutive_failures >= profile["website_down_checks"]:
+                reason = result.get("error") or f"HTTP {result.get('status_code') or 'check failed'}"
+                billing_details = _website_billing_details(site_id)
+                await _transition_fleet_alert(
+                    profile,
+                    down_key,
+                    True,
+                    alert_type="website_down",
+                    source=site_name,
+                    entity="Website",
+                    message=f"Website {site_name} is down after {consecutive_failures} failed checks: {reason}",
+                    details=billing_details,
+                )
+
+        if not profile["notify_tls_expiry"] or not isinstance(tls, dict):
+            continue
+        days_remaining = tls.get("days_remaining")
+        expires_at = tls.get("expires_at")
+        if not isinstance(days_remaining, (int, float)) or not isinstance(expires_at, str) or not expires_at:
+            continue
+        tls_key = f"site:{site_id}:tls-expiry"
+        if days_remaining <= profile["tls_expiry_days"]:
+            await _transition_fleet_alert(
+                profile,
+                tls_key,
+                expires_at,
+                alert_type="tls_expiry",
+                source=site_name,
+                entity="TLS certificate",
+                message=(
+                    f"TLS certificate for {site_name} expires in {int(days_remaining)} days "
+                    f"({expires_at})"
+                ),
+            )
+        else:
+            await _transition_fleet_alert(
+                profile,
+                tls_key,
+                False,
+                alert_type="tls_recovered",
+                source=site_name,
+                entity="TLS certificate",
+                message=f"TLS certificate for {site_name} is renewed; {int(days_remaining)} days remain",
+                notify=profile["notify_recovery"],
+            )
 
 
 async def refresh_snapshot():
@@ -575,6 +675,12 @@ async def refresh_snapshot():
     source_name = result["host"].get("hostname") or "Local Docker Engine"
     await evaluate_host_metric_alert(SOURCE_ID, source_name, "cpu", float(result["host"]["cpu"]))
     await evaluate_host_memory_alert(SOURCE_ID, source_name, float(result["host"]["mem_pct"]))
+    await evaluate_container_status_alerts(
+        SOURCE_ID,
+        source_name,
+        list(previous.values()),
+        containers,
+    )
     _snapshot = {"host": result["host"], "containers": containers, "updated_at": now, "error": None}
 
 
@@ -622,6 +728,14 @@ async def website_check_loop():
     while True:
         sites = file_store.sites()
         semaphore = asyncio.Semaphore(20)
+        billing_down_checks = min(
+            (
+                profile["website_down_checks"]
+                for profile in _active_alert_profiles()
+                if profile["notify_website_down"]
+            ),
+            default=_default_alert_settings["website_down_checks"],
+        )
 
         async def check(site):
             async with semaphore:
@@ -647,7 +761,7 @@ async def website_check_loop():
             file_store.record_billing_check(
                 site["id"],
                 result,
-                _alert_settings["website_down_checks"],
+                billing_down_checks,
             )
             await evaluate_website_alerts(site, result, result["consecutive_failures"])
         await asyncio.sleep(60)
@@ -1157,6 +1271,7 @@ async def agent_report(body: AgentReport, x_agent_token: str | None = Header(def
     agent = file_store.agent(agent_id)
     if not agent:
         raise HTTPException(401, "Agent has been revoked")
+    previous_containers = agent.get("containers") or []
     host_string_fields = {"os", "docker_version"}
     host_numeric_fields = {
         "cpus", "cpu", "mem_total", "mem_used", "mem_pct", "load1", "load5", "load15",
@@ -1185,6 +1300,12 @@ async def agent_report(body: AgentReport, x_agent_token: str | None = Header(def
 
     now = datetime.now(timezone.utc).isoformat()
     source_id = f"agent-{agent_id}"
+    await evaluate_container_status_alerts(
+        source_id,
+        agent["name"],
+        previous_containers,
+        containers,
+    )
     file_store.append_record(
         "host-metrics",
         {"ts": now, "key": source_id, "cpu": host.get("cpu", 0), "mem_pct": host.get("mem_pct", 0)},
@@ -1614,11 +1735,12 @@ class AlertTestRequest(BaseModel):
 
 @app.get("/api/alerts/settings")
 async def get_alert_settings():
-    return {**_alert_settings, "smtp_configured": smtp_configured()}
+    return _alert_settings_response()
 
 
 @app.put("/api/alerts/settings")
 async def update_alert_settings(settings: AlertSettings):
+    global _alert_next_profile_number
     data = settings.model_dump()
     try:
         data["recipients"] = [validate_email(recipient) for recipient in data["recipients"] if recipient.strip()]
@@ -1627,17 +1749,49 @@ async def update_alert_settings(settings: AlertSettings):
     if not data["recipients"]:
         raise HTTPException(400, "Add at least one recipient email before setting alerts")
     data["enabled"] = True
+    profile = {
+        **data,
+        "id": uuid.uuid4().hex,
+        "number": _alert_next_profile_number,
+    }
+    _alert_profiles.append(profile)
+    _alert_next_profile_number += 1
     _alert_settings.update(data)
-    file_store.save_alert_settings(_alert_settings)
-    return {**_alert_settings, "smtp_configured": smtp_configured()}
+    _persist_alert_profiles()
+    return {**_alert_settings_response(), "created_profile": dict(profile)}
+
+
+@app.delete("/api/alerts/settings/{profile_id}")
+async def delete_alert_profile(profile_id: str):
+    global _alert_settings
+    profile = next((item for item in _alert_profiles if item["id"] == profile_id), None)
+    if not profile:
+        raise HTTPException(404, "Alert configuration not found")
+    _alert_profiles.remove(profile)
+    if _alert_profiles:
+        latest_alert_profile = max(_alert_profiles, key=lambda item: item["number"])
+        _alert_settings = {
+            **_default_alert_settings,
+            **{
+                key: latest_alert_profile.get(key, value)
+                for key, value in _default_alert_settings.items()
+            },
+            "enabled": True,
+        }
+    else:
+        _alert_settings = {**_default_alert_settings, "recipients": [], "enabled": False}
+    _persist_alert_profiles()
+    return _alert_settings_response()
 
 
 @app.delete("/api/alerts/settings")
 async def delete_alert_settings():
-    _alert_settings.clear()
-    _alert_settings.update(_default_alert_settings)
-    file_store.save_alert_settings(_alert_settings)
-    return {**_alert_settings, "smtp_configured": smtp_configured()}
+    global _alert_profiles, _alert_next_profile_number, _alert_settings
+    _alert_profiles = []
+    _alert_next_profile_number = 1
+    _alert_settings = {**_default_alert_settings, "recipients": [], "enabled": False}
+    _persist_alert_profiles()
+    return _alert_settings_response()
 
 
 @app.post("/api/alerts/test")

@@ -10,8 +10,11 @@ from file_store import FileStore
 
 def _settings():
     return {
+        "id": "test-profile",
+        "number": 1,
         "enabled": True,
         "recipients": ["ops@example.com"],
+        "notify_stopped": True,
         "notify_cpu": True,
         "notify_memory": True,
         "notify_source_offline": True,
@@ -31,8 +34,10 @@ def _settings():
 
 def _configure(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
+    settings = _settings()
     monkeypatch.setattr(live_server, "file_store", store)
-    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    monkeypatch.setattr(live_server, "_alert_settings", settings)
+    monkeypatch.setattr(live_server, "_alert_profiles", [settings])
     sent = []
     monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
     return store, sent
@@ -42,29 +47,53 @@ def test_saving_alert_settings_enables_emails_and_delete_preserves_history(tmp_p
     store = FileStore(tmp_path)
     monkeypatch.setattr(live_server, "file_store", store)
     monkeypatch.setattr(live_server, "_alert_settings", dict(live_server._default_alert_settings))
+    monkeypatch.setattr(live_server, "_alert_profiles", [])
+    monkeypatch.setattr(live_server, "_alert_next_profile_number", 1)
     monkeypatch.setattr(live_server, "smtp_configured", lambda: True)
 
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(live_server.update_alert_settings(live_server.AlertSettings()))
     assert exc_info.value.status_code == 400
 
-    saved = asyncio.run(live_server.update_alert_settings(
-        live_server.AlertSettings(recipients=["ops@example.com"])
+    first = asyncio.run(live_server.update_alert_settings(
+        live_server.AlertSettings(
+            recipients=["ops@example.com"],
+            notify_cpu=True,
+            notify_memory=False,
+        )
     ))
-    assert saved["enabled"] is True
-    assert saved["recipients"] == ["ops@example.com"]
+    second = asyncio.run(live_server.update_alert_settings(
+        live_server.AlertSettings(
+            recipients=["admin@example.com"],
+            notify_cpu=False,
+            notify_memory=True,
+        )
+    ))
+    assert first["enabled"] is True
+    assert [profile["number"] for profile in second["profiles"]] == [1, 2]
+    assert second["profiles"][0]["notify_cpu"] is True
+    assert second["profiles"][0]["notify_memory"] is False
+    assert second["profiles"][1]["notify_cpu"] is False
+    assert second["profiles"][1]["notify_memory"] is True
 
     activity = {"id": "alert-1", "message": "Test alert", "emailed": True}
     store.append_alert(activity)
-    deleted = asyncio.run(live_server.delete_alert_settings())
+    deleted = asyncio.run(live_server.delete_alert_profile(first["created_profile"]["id"]))
 
-    assert deleted["enabled"] is False
-    assert deleted["recipients"] == []
+    assert deleted["enabled"] is True
+    assert [profile["number"] for profile in deleted["profiles"]] == [2]
+    assert store.alerts() == [activity]
+
+    deleted_all = asyncio.run(live_server.delete_alert_settings())
+    assert deleted_all["enabled"] is False
+    assert deleted_all["profiles"] == []
     assert store.alerts() == [activity]
 
 
 def test_sustained_cpu_above_100_percent_sends_alert_and_recovery(tmp_path, monkeypatch):
     store, sent = _configure(tmp_path, monkeypatch)
+    second_profile = {**_settings(), "id": "second-profile", "number": 2, "notify_cpu": False}
+    monkeypatch.setattr(live_server, "_alert_profiles", [live_server._alert_profiles[0], second_profile])
     fixed_now = datetime.now(timezone.utc).replace(microsecond=0)
 
     class FixedDateTime(datetime):
@@ -84,6 +113,7 @@ def test_sustained_cpu_above_100_percent_sends_alert_and_recovery(tmp_path, monk
     asyncio.run(live_server.evaluate_host_metric_alert(source_id, "test-vm", "cpu", 160))
     assert [alert["type"] for alert in store.alerts()] == ["cpu"]
     assert store.alerts()[0]["emailed"] is True
+    assert store.alerts()[0]["alert_profile_id"] == "test-profile"
     assert len(sent) == 1
 
     asyncio.run(live_server.evaluate_host_metric_alert(source_id, "test-vm", "cpu", 140))
@@ -127,6 +157,37 @@ def test_source_and_agent_vm_offline_alerts_recover(tmp_path, monkeypatch):
     }
 
 
+def test_container_stop_remove_and_recovery_alerts_are_profile_scoped(tmp_path, monkeypatch):
+    store, _sent = _configure(tmp_path, monkeypatch)
+    asyncio.run(live_server.evaluate_container_status_alerts(
+        "agent-test",
+        "test-vm",
+        [],
+        [{"id": "container-id", "name": "web", "state": "running"}],
+    ))
+    asyncio.run(live_server.evaluate_container_status_alerts(
+        "agent-test",
+        "test-vm",
+        [{"id": "container-id", "name": "web", "state": "running"}],
+        [],
+    ))
+    asyncio.run(live_server.evaluate_container_status_alerts(
+        "agent-test",
+        "test-vm",
+        [],
+        [{"id": "container-id", "name": "web", "state": "running"}],
+    ))
+    asyncio.run(live_server.evaluate_container_status_alerts(
+        "agent-test",
+        "test-vm",
+        [{"id": "container-id", "name": "web", "state": "running"}],
+        [{"id": "container-id", "name": "web", "state": "exited"}],
+    ))
+
+    assert [alert["type"] for alert in store.alerts()] == ["stopped", "recovered", "stopped"]
+    assert "removed" in store.alerts()[2]["message"]
+
+
 def test_gcp_vm_offline_alert_recovers_when_running(tmp_path, monkeypatch):
     store, _sent = _configure(tmp_path, monkeypatch)
 
@@ -147,8 +208,8 @@ def test_gcp_vm_offline_alert_recovers_when_running(tmp_path, monkeypatch):
 def test_website_and_tls_alert_thresholds_are_configurable(tmp_path, monkeypatch):
     store, _sent = _configure(tmp_path, monkeypatch)
     site = {"id": "site-id", "name": "Main site", "url": "https://example.com"}
-    live_server._alert_settings["website_down_checks"] = 3
-    live_server._alert_settings["tls_expiry_days"] = 15
+    live_server._alert_profiles[0]["website_down_checks"] = 3
+    live_server._alert_profiles[0]["tls_expiry_days"] = 15
 
     asyncio.run(live_server.evaluate_website_alerts(
         site, {"up": False, "error": "connection failed"}, 2,
@@ -178,7 +239,8 @@ def test_website_and_tls_alert_thresholds_are_configurable(tmp_path, monkeypatch
 
 def test_smtp_test_uses_unsaved_recipients_and_deduplicates(monkeypatch):
     sent = []
-    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    settings = _settings()
+    monkeypatch.setattr(live_server, "_alert_settings", settings)
     monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("SMTP_FROM", "monitor@example.com")

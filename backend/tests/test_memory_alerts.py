@@ -7,6 +7,8 @@ from file_store import FileStore
 
 def _settings():
     return {
+        "id": "test-profile",
+        "number": 1,
         "enabled": True,
         "recipients": ["ops@example.com"],
         "notify_memory": True,
@@ -18,8 +20,10 @@ def _settings():
 
 def test_sustained_host_memory_sends_one_alert_and_recovery(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
+    settings = _settings()
     monkeypatch.setattr(live_server, "file_store", store)
-    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    monkeypatch.setattr(live_server, "_alert_settings", settings)
+    monkeypatch.setattr(live_server, "_alert_profiles", [settings])
     sent = []
     monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
 
@@ -75,8 +79,10 @@ def test_sustained_host_memory_sends_one_alert_and_recovery(tmp_path, monkeypatc
 
 def test_host_memory_alert_waits_for_configured_duration(tmp_path, monkeypatch):
     store = FileStore(tmp_path)
+    settings = _settings()
     monkeypatch.setattr(live_server, "file_store", store)
-    monkeypatch.setattr(live_server, "_alert_settings", _settings())
+    monkeypatch.setattr(live_server, "_alert_settings", settings)
+    monkeypatch.setattr(live_server, "_alert_profiles", [settings])
     sent = []
     monkeypatch.setattr(live_server, "send_email", lambda *args: sent.append(args))
 

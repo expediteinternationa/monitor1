@@ -23,9 +23,24 @@ def s():
 @pytest.fixture(scope="module", autouse=True)
 def restore_settings():
     orig = requests.get(f"{API}/alerts/settings").json()
-    orig.pop("smtp_configured", None)
+    original_profiles = orig.get("profiles") or []
     yield
-    requests.put(f"{API}/alerts/settings", json=orig)
+    requests.delete(f"{API}/alerts/settings")
+    if original_profiles:
+        settings_keys = (
+            "recipients", "notify_stopped", "notify_cpu", "notify_memory",
+            "notify_source_offline", "notify_vm_offline", "notify_website_down",
+            "notify_tls_expiry", "notify_recovery", "cpu_threshold", "cpu_minutes",
+            "memory_threshold", "memory_minutes", "source_offline_minutes",
+            "website_down_checks", "tls_expiry_days",
+        )
+        for profile in sorted(original_profiles, key=lambda item: item["number"]):
+            requests.put(f"{API}/alerts/settings", json={
+                key: profile[key] for key in settings_keys if key in profile
+            })
+    elif orig.get("enabled") and orig.get("recipients"):
+        orig.pop("smtp_configured", None)
+        requests.put(f"{API}/alerts/settings", json=orig)
     requests.delete(f"{API}/sources/{AGENT_SID}")
 
 
