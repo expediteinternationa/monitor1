@@ -43,10 +43,30 @@ POLL_INTERVAL = 10
 SOURCE_ID = "docker-host"
 MONITOR_SITE = "monitor-dashboard"
 SUBSCRIPTION_REMINDER_TIMEZONE = timezone(timedelta(hours=5, minutes=30), "Asia/Kolkata")
-SUBSCRIPTION_REMINDER_HOUR = 11
+SUBSCRIPTION_REMINDER_TIME = os.environ.get("SUBSCRIPTION_REMINDER_TIME", "11:00")
+
+
+def _parse_subscription_reminder_time(value: str) -> tuple[int, int]:
+    try:
+        parsed = datetime.strptime(value, "%H:%M")
+    except ValueError as exc:
+        raise ValueError(
+            "SUBSCRIPTION_REMINDER_TIME must use 24-hour HH:MM format, for example 11:00"
+        ) from exc
+    if parsed.strftime("%H:%M") != value:
+        raise ValueError(
+            "SUBSCRIPTION_REMINDER_TIME must use 24-hour HH:MM format, for example 11:00"
+        )
+    return parsed.hour, parsed.minute
+
+
+SUBSCRIPTION_REMINDER_HOUR, SUBSCRIPTION_REMINDER_MINUTE = _parse_subscription_reminder_time(
+    SUBSCRIPTION_REMINDER_TIME
+)
 
 _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
 _domain_check_locks: dict[str, asyncio.Lock] = {}
+_domain_schedule_changed = asyncio.Event()
 _monitor_started_at = datetime.now(timezone.utc)
 
 
@@ -108,11 +128,19 @@ class DomainCreate(BaseModel):
     registrar: str = Field(min_length=1, max_length=100)
     recipient_email: str = Field(min_length=1, max_length=254)
     remind_days_before: int = Field(default=15, ge=0, le=365)
+    reminder_time: str = Field(
+        default=SUBSCRIPTION_REMINDER_TIME,
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
 
 
 class DomainUpdate(BaseModel):
     recipient_email: str | None = Field(default=None, max_length=254)
     remind_days_before: int | None = Field(default=None, ge=0, le=365)
+    reminder_time: str | None = Field(
+        default=None,
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
 
 
 _default_alert_settings = {
@@ -625,19 +653,19 @@ async def website_check_loop():
         await asyncio.sleep(60)
 
 
-async def check_domain_renewal(domain: dict, *, send_subscription_reminders: bool = False):
+async def check_domain_renewal(domain: dict, *, send_reminders: bool = False):
     lock = _domain_check_locks.setdefault(domain["id"], asyncio.Lock())
     async with lock:
         await _check_domain_renewal_locked(
             domain,
-            send_subscription_reminders=send_subscription_reminders,
+            send_reminders=send_reminders,
         )
 
 
 async def _check_domain_renewal_locked(
     domain: dict,
     *,
-    send_subscription_reminders: bool = False,
+    send_reminders: bool = False,
 ):
     domain_id = domain["id"]
     try:
@@ -653,7 +681,7 @@ async def _check_domain_renewal_locked(
             registrar=domain["registrar"],
         )
         current = file_store.record_domain_resources(domain_id, resources)
-        if current and send_subscription_reminders:
+        if current and send_reminders:
             await _check_domain_subscription_reminders(current)
         return
 
@@ -666,8 +694,10 @@ async def _check_domain_renewal_locked(
         registrar=domain["registrar"],
     )
     current = file_store.record_domain_resources(domain_id, resources) or current
-    if send_subscription_reminders:
+    if send_reminders:
         await _check_domain_subscription_reminders(current)
+    if not send_reminders:
+        return
     days_remaining = (expiry - datetime.now(timezone.utc).date()).days
     if (
         days_remaining > current["remind_days_before"]
@@ -704,14 +734,22 @@ async def _check_domain_renewal_locked(
     file_store.mark_domain_notified(domain_id, expiry_text)
 
 
-def next_subscription_reminder_at(now: datetime | None = None) -> datetime:
+def next_subscription_reminder_at(
+    now: datetime | None = None,
+    reminder_time: str | None = None,
+) -> datetime:
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     local_now = current.astimezone(SUBSCRIPTION_REMINDER_TIMEZONE)
+    hour, minute = (
+        _parse_subscription_reminder_time(reminder_time)
+        if reminder_time is not None
+        else (SUBSCRIPTION_REMINDER_HOUR, SUBSCRIPTION_REMINDER_MINUTE)
+    )
     scheduled = local_now.replace(
-        hour=SUBSCRIPTION_REMINDER_HOUR,
-        minute=0,
+        hour=hour,
+        minute=minute,
         second=0,
         microsecond=0,
     )
@@ -769,7 +807,8 @@ async def _check_domain_subscription_reminders(domain: dict):
             f"Expiry date: {expiry_text}\n"
             f"Status: {timing}\n"
             f"Reminder threshold: {threshold} days before expiry\n"
-            "This reminder is sent daily at 11:00 Asia/Kolkata while the subscription "
+            f"This reminder is sent daily at {domain.get('reminder_time') or SUBSCRIPTION_REMINDER_TIME} "
+            "Asia/Kolkata while the subscription "
             "is within its configured reminder window.\n"
         )
         try:
@@ -796,30 +835,62 @@ async def _check_domain_subscription_reminders(domain: dict):
         )
 
 
-async def _check_all_domains(*, send_subscription_reminders: bool):
-    domains = file_store.domains()
+async def _check_domains(domains: list[dict], *, send_reminders: bool):
     semaphore = asyncio.Semaphore(5)
 
     async def check(domain):
         async with semaphore:
             await check_domain_renewal(
                 domain,
-                send_subscription_reminders=send_subscription_reminders,
+                send_reminders=send_reminders,
             )
 
     await asyncio.gather(*(check(domain) for domain in domains))
 
 
+async def _check_all_domains(*, send_reminders: bool):
+    await _check_domains(
+        file_store.domains(),
+        send_reminders=send_reminders,
+    )
+
+
 async def domain_renewal_loop():
-    next_run = next_subscription_reminder_at()
-    await _check_all_domains(send_subscription_reminders=False)
+    await _check_all_domains(send_reminders=False)
     while True:
-        now = datetime.now(timezone.utc).astimezone(SUBSCRIPTION_REMINDER_TIMEZONE)
-        delay = (next_run - now).total_seconds()
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await _check_all_domains(send_subscription_reminders=True)
-        next_run += timedelta(days=1)
+        _domain_schedule_changed.clear()
+        domains = file_store.domains()
+        if not domains:
+            try:
+                await asyncio.wait_for(_domain_schedule_changed.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
+            continue
+
+        now = datetime.now(timezone.utc)
+        next_runs = {
+            domain["id"]: next_subscription_reminder_at(
+                now,
+                domain.get("reminder_time") or SUBSCRIPTION_REMINDER_TIME,
+            )
+            for domain in domains
+        }
+        next_run = min(next_runs.values())
+        delay = max(0, (next_run - datetime.now(timezone.utc)).total_seconds())
+        try:
+            await asyncio.wait_for(_domain_schedule_changed.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        if _domain_schedule_changed.is_set():
+            continue
+
+        run_at = datetime.now(timezone.utc)
+        due_domains = [
+            domain
+            for domain in file_store.domains()
+            if domain["id"] in next_runs and next_runs[domain["id"]] <= run_at
+        ]
+        await _check_domains(due_domains, send_reminders=True)
 
 
 @asynccontextmanager
@@ -1151,6 +1222,7 @@ async def list_domains():
     today = datetime.now(timezone.utc).date()
     result = []
     for domain in file_store.domains():
+        domain.setdefault("reminder_time", SUBSCRIPTION_REMINDER_TIME)
         expiry_text = domain.get("expiry_date")
         try:
             domain["days_remaining"] = (date.fromisoformat(expiry_text) - today).days if expiry_text else None
@@ -1180,7 +1252,9 @@ async def add_domain(body: DomainCreate):
             registrar,
             recipient,
             body.remind_days_before,
+            body.reminder_time,
         )
+        _domain_schedule_changed.set()
         await check_domain_renewal(domain_record)
         return next(
             (item for item in file_store.domains() if item["id"] == domain_record["id"]),
@@ -1196,9 +1270,11 @@ async def update_domain(domain_id: str, body: DomainUpdate):
         raise HTTPException(400, "Invalid domain ID")
     updates = body.model_dump(exclude_unset=True)
     if not updates:
-        raise HTTPException(400, "Provide a recipient email or reminder threshold to update")
+        raise HTTPException(400, "Provide an email, reminder threshold, or reminder time to update")
     if "remind_days_before" in updates and updates["remind_days_before"] is None:
         raise HTTPException(400, "Reminder days cannot be null")
+    if "reminder_time" in updates and updates["reminder_time"] is None:
+        raise HTTPException(400, "Reminder time cannot be null")
     try:
         if "recipient_email" in updates:
             updates["recipient_email"] = validate_email(updates["recipient_email"] or "")
@@ -1207,6 +1283,8 @@ async def update_domain(domain_id: str, body: DomainUpdate):
         raise HTTPException(400, str(exc)) from exc
     if not updated:
         raise HTTPException(404, "Domain not found")
+    if "reminder_time" in updates:
+        _domain_schedule_changed.set()
     return updated
 
 
@@ -1217,6 +1295,7 @@ async def remove_domain(domain_id: str):
     if not file_store.delete_domain(domain_id):
         raise HTTPException(404, "Domain not found")
     _domain_check_locks.pop(domain_id, None)
+    _domain_schedule_changed.set()
     return {"ok": True}
 
 
@@ -1602,6 +1681,7 @@ async def settings():
         "registrar_api_capabilities": api_capabilities,
         "domain_expiry_api_error": api_error,
         "smtp_configured": smtp_configured(),
+        "subscription_reminder_time": SUBSCRIPTION_REMINDER_TIME,
     }
 
 

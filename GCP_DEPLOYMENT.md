@@ -149,8 +149,11 @@ An optional `subscriptions` endpoint maps linked product renewals; matching
 labels may be the domain itself or an email address at that domain. Subscription
 reminders go to the client email saved on the domain entry, independently of the
 global Alerts switch. Once a linked subscription enters that domain's reminder
-window, a reminder is sent once per day at 11:00 Asia/Kolkata, through its
-expiry date. SMTP must still be configured and reachable.
+window, a reminder is sent once per day through its expiry date. Set each
+domain's mail time in Setup using 24-hour `HH:MM` format (Asia/Kolkata).
+`SUBSCRIPTION_REMINDER_TIME` in the VM's private `.env` supplies the default
+for new domains and defaults to `11:00`; restart the app after changing it.
+SMTP must still be configured and reachable.
 
 The GoDaddy API response shown for the account can be configured like this:
 

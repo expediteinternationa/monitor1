@@ -5,6 +5,7 @@ from email.message import EmailMessage
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 import domain_monitor
 import live_server
@@ -399,12 +400,14 @@ def test_smtp_email_is_sent_through_configured_server(monkeypatch):
 
 def test_domain_store_persists_reminder_settings_and_check_results(tmp_path):
     store = FileStore(tmp_path)
-    domain = store.add_domain("example.com", "Registrar", "client@example.com", 15)
+    domain = store.add_domain("example.com", "Registrar", "client@example.com", 15, "09:30")
     assert store.domains()[0]["remind_days_before"] == 15
-    store.update_domain(domain["id"], {"remind_days_before": 30})
+    assert store.domains()[0]["reminder_time"] == "09:30"
+    store.update_domain(domain["id"], {"remind_days_before": 30, "reminder_time": "17:45"})
     store.record_domain_check(domain["id"], expiry_date="2027-05-04")
     assert store.domains()[0]["expiry_date"] == "2027-05-04"
     assert store.domains()[0]["remind_days_before"] == 30
+    assert store.domains()[0]["reminder_time"] == "17:45"
     assert store.delete_domain(domain["id"])
     assert store.domains() == []
 
@@ -482,13 +485,31 @@ def test_subscription_renewal_alert_uses_client_email_daily_without_global_toggl
     assert store.domains()[0]["subscriptions"][0]["last_notified_date"] == "2026-12-08"
 
 
-def test_subscription_reminder_schedule_uses_11am_asia_kolkata():
-    ist = live_server.SUBSCRIPTION_REMINDER_TIMEZONE
-    before = datetime(2026, 12, 7, 10, 30, tzinfo=ist)
-    after = datetime(2026, 12, 7, 11, 0, 1, tzinfo=ist)
+def test_subscription_reminder_time_can_be_configured():
+    assert live_server._parse_subscription_reminder_time("17:45") == (17, 45)
+    with pytest.raises(ValueError, match="24-hour HH:MM"):
+        live_server._parse_subscription_reminder_time("25:00")
+    domain = live_server.DomainCreate(
+        domain="example.com",
+        registrar="Registrar",
+        recipient_email="client@example.com",
+        reminder_time="17:45",
+    )
+    assert domain.reminder_time == "17:45"
+    with pytest.raises(ValidationError):
+        live_server.DomainCreate(
+            domain="example.com",
+            registrar="Registrar",
+            recipient_email="client@example.com",
+            reminder_time="25:00",
+        )
 
-    assert live_server.next_subscription_reminder_at(before) == datetime(2026, 12, 7, 11, 0, tzinfo=ist)
-    assert live_server.next_subscription_reminder_at(after) == datetime(2026, 12, 8, 11, 0, tzinfo=ist)
+    ist = live_server.SUBSCRIPTION_REMINDER_TIMEZONE
+    before = datetime(2026, 12, 7, 17, 30, tzinfo=ist)
+    after = datetime(2026, 12, 7, 17, 45, 1, tzinfo=ist)
+
+    assert live_server.next_subscription_reminder_at(before, "17:45") == datetime(2026, 12, 7, 17, 45, tzinfo=ist)
+    assert live_server.next_subscription_reminder_at(after, "17:45") == datetime(2026, 12, 8, 17, 45, tzinfo=ist)
 
 
 def test_due_domain_reminder_is_sent_once_per_expiry_date(tmp_path, monkeypatch):
@@ -508,7 +529,9 @@ def test_due_domain_reminder_is_sent_once_per_expiry_date(tmp_path, monkeypatch)
     monkeypatch.setattr(live_server, "send_email", send_email)
 
     asyncio.run(live_server.check_domain_renewal(domain))
-    asyncio.run(live_server.check_domain_renewal(domain))
+    assert sent == []
+    asyncio.run(live_server.check_domain_renewal(domain, send_reminders=True))
+    asyncio.run(live_server.check_domain_renewal(domain, send_reminders=True))
 
     assert len(sent) == 1
     assert sent[0][0] == "client@example.com"

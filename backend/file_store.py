@@ -697,6 +697,7 @@ class FileStore:
         registrar: str,
         recipient_email: str,
         remind_days_before: int = 15,
+        reminder_time: str = "11:00",
     ) -> dict:
         normalized_domain = self._text(domain, 253).strip().lower()
         registrar_name = self._text(registrar, 100).strip()
@@ -720,6 +721,7 @@ class FileStore:
                 "registrar": registrar_name,
                 "recipient_email": email,
                 "remind_days_before": remind_days_before,
+                "reminder_time": reminder_time,
                 "expiry_date": None,
                 "last_checked_at": None,
                 "lookup_error": None,
@@ -758,6 +760,8 @@ class FileStore:
                 item["recipient_email"] = recipient
             if "remind_days_before" in updates:
                 item["remind_days_before"] = int(updates["remind_days_before"])
+            if "reminder_time" in updates:
+                item["reminder_time"] = self._text(updates["reminder_time"], 5).strip()
             item["updated_at"] = datetime.now(timezone.utc).isoformat()
             domains[domain_id] = item
             self._write_json(self.domains_path, domains)

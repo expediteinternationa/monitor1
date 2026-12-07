@@ -41,6 +41,7 @@ export function RemoteMonitoringSetup() {
   const [registrarName, setRegistrarName] = useState("");
   const [domainRecipient, setDomainRecipient] = useState("");
   const [remindDaysBefore, setRemindDaysBefore] = useState(15);
+  const [reminderTime, setReminderTime] = useState("");
   const [domainEdits, setDomainEdits] = useState({});
   const [dashboardUrl, setDashboardUrl] = useState(window.location.origin);
   const [caPath, setCaPath] = useState("");
@@ -167,8 +168,10 @@ export function RemoteMonitoringSetup() {
         registrar: registrarName.trim(),
         recipient_email: domainRecipient.trim(),
         remind_days_before: Number(remindDaysBefore),
+        reminder_time: reminderTime || settings.subscription_reminder_time || "11:00",
       });
       setDomainName(""); setRegistrarName(""); setDomainRecipient(""); setRemindDaysBefore(15);
+      setReminderTime(settings.subscription_reminder_time || "11:00");
       setMessage("Domain saved. Expiry lookup runs daily.");
       await refresh();
     } catch (requestError) {
@@ -185,6 +188,7 @@ export function RemoteMonitoringSetup() {
       await api.put(`/domains/${encodeURIComponent(domain.id)}`, {
         recipient_email: edits.recipient_email ?? domain.recipient_email,
         remind_days_before: Number(edits.remind_days_before ?? domain.remind_days_before),
+        reminder_time: edits.reminder_time ?? domain.reminder_time ?? settings.subscription_reminder_time ?? "11:00",
       });
       setDomainEdits((current) => {
         const next = { ...current };
@@ -220,6 +224,7 @@ export function RemoteMonitoringSetup() {
       [domain.id]: {
         recipient_email: current[domain.id]?.recipient_email ?? domain.recipient_email,
         remind_days_before: current[domain.id]?.remind_days_before ?? domain.remind_days_before,
+        reminder_time: current[domain.id]?.reminder_time ?? domain.reminder_time ?? settings.subscription_reminder_time ?? "11:00",
         [key]: value,
       },
     }));
@@ -274,7 +279,7 @@ export function RemoteMonitoringSetup() {
     </div>
     <div className="border-t border-[#232834] pt-5">
       <div className="flex items-center gap-2"><BellRing size={16} className="text-cyan-300" /><h3 className="font-display text-lg font-semibold text-slate-100">Domain renewal reminders</h3></div>
-      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor domain expiry, DNS records, nameservers, and linked subscription renewals using each registrar’s configured HTTPS JSON APIs. Domain and linked subscription reminders go to the saved client email. Linked subscription reminders are sent daily at 11:00 Asia/Kolkata while inside the configured alert-days window, independently of the Alerts master switch.</p>
+      <p className="mt-1 text-xs leading-5 text-slate-500">Monitor domain expiry, DNS records, nameservers, and linked subscription renewals using each registrar’s configured HTTPS JSON APIs. Domain and linked subscription reminders go to the saved client email. Linked subscription reminders are sent daily at each domain’s configured time while inside its alert-days window, independently of the Alerts master switch. New domains default to {settings.subscription_reminder_time || "11:00"} Asia/Kolkata.</p>
       {!settings.domain_expiry_api_configured && <p role="status" className="mt-3 rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-amber-900">
         Registrar API is not configured. Set <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code> in the server <code>.env</code>, then restart the app. {settings.domain_expiry_api_error || "Each provider needs an HTTPS expiry API URL and JSON field mapping; DNS, nameserver, and subscription APIs are optional."}
       </p>}
@@ -282,12 +287,15 @@ export function RemoteMonitoringSetup() {
       {settings.domain_expiry_api_registrars && settings.domain_expiry_api_registrars.length > 0 && <p className="mt-2 text-[10px] leading-5 text-slate-500">Configured registrar APIs: {settings.domain_expiry_api_registrars.join(", ")}.</p>}
       <p className="mt-2 text-[10px] leading-5 text-slate-500">Configure one profile per registrar in <code>DOMAIN_EXPIRY_PROVIDERS_JSON</code>; the registrar entered for each domain must match a profile name. Profiles map HTTPS GET endpoints and JSON field paths, so providers with different API formats can be configured independently. Keep credentials only in the server <code>.env</code>; they are not stored with domains or shown here.</p>
       {settings.registrar_api_capabilities && Object.keys(settings.registrar_api_capabilities).length > 0 && <p className="mt-2 text-[10px] leading-5 text-slate-500">Configured API capabilities: {Object.entries(settings.registrar_api_capabilities).map(([name, capabilities]) => `${name} (${capabilities.join(", ")})`).join("; ")}.</p>}
-      <form onSubmit={addDomain} className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
+      <form onSubmit={addDomain} className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-6">
         <input value={domainName} onChange={(event) => setDomainName(event.target.value)} required maxLength={253} placeholder="Registered domain, e.g. example.com" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-cyan-500/50" />
         <input value={registrarName} onChange={(event) => setRegistrarName(event.target.value)} required maxLength={100} placeholder="Registrar, e.g. GoDaddy or Cloudflare" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" />
         <input value={domainRecipient} onChange={(event) => setDomainRecipient(event.target.value)} required type="email" maxLength={254} placeholder="Client email" className="rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 outline-none focus:border-cyan-500/50" />
         <label className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-400">Alert days before
           <input value={remindDaysBefore} onChange={(event) => setRemindDaysBefore(event.target.value)} required type="number" min="0" max="365" className="w-16 rounded border border-[#303747] bg-[#0d1015] px-2 py-1 text-sm text-slate-200" />
+        </label>
+        <label className="flex items-center gap-2 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-400">Mail time (IST)
+          <input value={reminderTime || settings.subscription_reminder_time || "11:00"} onChange={(event) => setReminderTime(event.target.value)} required type="time" className="min-w-0 flex-1 rounded border border-[#303747] bg-[#0d1015] px-2 py-1 text-sm text-slate-200" />
         </label>
         <button type="submit" disabled={busy} className="flex items-center justify-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2.5 text-xs font-medium text-cyan-300 disabled:opacity-50"><Plus size={14} />Add domain</button>
       </form>
@@ -317,6 +325,9 @@ export function RemoteMonitoringSetup() {
             </label>
             <label className="text-[10px] text-slate-500">Alert days before
               <input value={edits.remind_days_before ?? domain.remind_days_before} onChange={(event) => updateDomainEdit(domain, "remind_days_before", event.target.value)} required type="number" min="0" max="365" className="mt-1 block w-24 rounded border border-[#303747] bg-[#080a0d] px-2 py-1.5 text-xs text-slate-200" />
+            </label>
+            <label className="text-[10px] text-slate-500">Mail time (IST)
+              <input value={edits.reminder_time ?? domain.reminder_time ?? settings.subscription_reminder_time ?? "11:00"} onChange={(event) => updateDomainEdit(domain, "reminder_time", event.target.value)} required type="time" className="mt-1 block w-28 rounded border border-[#303747] bg-[#080a0d] px-2 py-1.5 text-xs text-slate-200" />
             </label>
             <button type="button" onClick={() => saveDomain(domain)} disabled={busy} className="flex items-center gap-1.5 rounded-md border border-[#303747] px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><Save size={13} />Save</button>
           </div>
