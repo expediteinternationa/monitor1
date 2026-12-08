@@ -328,9 +328,15 @@ class FileStore:
         container_id: str,
         action: str,
         tail: int = 100,
+        path: str | None = None,
+        content: str | None = None,
     ) -> dict:
-        if action not in {"start", "stop", "restart", "logs"}:
+        if action not in {"start", "stop", "restart", "logs", "files-list", "files-read", "files-write"}:
             raise ValueError("Unsupported agent command")
+        if action.startswith("files-") and not path:
+            raise ValueError("A container path is required")
+        if action == "files-write" and content is None:
+            raise ValueError("File content is required")
         with self._lock:
             agents = self._read_json(self.agents_path, {})
             commands = self._read_json(self.agent_commands_path, {})
@@ -355,6 +361,10 @@ class FileStore:
                 "status": "pending",
                 "created_at": now.isoformat(),
             }
+            if path is not None:
+                command["path"] = path
+            if content is not None:
+                command["content"] = content
             commands[command_id] = command
             if len(commands) > 500:
                 commands = dict(list(commands.items())[-500:])
@@ -502,7 +512,12 @@ class FileStore:
         return {
             "live_hours": live_hours,
             "downtime_hours": downtime_hours,
-            "amount": round(live_hours * float(entry["hourly_rate"]), 2),
+            "previous_amount": float(entry.get("previous_amount", 0)),
+            "amount": round(
+                float(entry.get("previous_amount", 0))
+                + live_hours * float(entry["hourly_rate"]),
+                2,
+            ),
             "active": ends_at is None or ends_at > now,
         }
 
@@ -524,6 +539,7 @@ class FileStore:
         ends_at: str | None,
         hourly_rate: float,
         currency: str,
+        email_schedule: dict | None = None,
     ) -> dict:
         start = parse_time(starts_at)
         end = parse_time(ends_at) if ends_at else None
@@ -545,6 +561,8 @@ class FileStore:
             "downtime_seconds": 0.0,
             "manual_live_seconds": 0.0,
             "manual_downtime_seconds": 0.0,
+            "previous_amount": 0.0,
+            "email_schedule": email_schedule,
             "tracking": {"state": "unknown", "started_at": None, "last_check_at": None},
             "created_at": now.isoformat(),
         }
@@ -649,6 +667,52 @@ class FileStore:
             self._write_json(self.billing_path, entries)
             return {**entry, **self._billing_totals(entry, now)}
 
+    def add_billing_previous_amount(self, entry_id: str, amount: float) -> dict | None:
+        if not math.isfinite(amount) or amount <= 0:
+            raise ValueError("Previous amount must be greater than zero")
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entry = entries.get(entry_id)
+            if not entry:
+                return None
+            entry["previous_amount"] = float(entry.get("previous_amount", 0)) + amount
+            self._write_json(self.billing_path, entries)
+            return {**entry, **self._billing_totals(entry, now)}
+
+    def update_billing_schedule(self, entry_id: str, schedule: dict | None) -> dict | None:
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entry = entries.get(entry_id)
+            if not entry:
+                return None
+            entry["email_schedule"] = schedule
+            self._write_json(self.billing_path, entries)
+            return {**entry, **self._billing_totals(entry, datetime.now(timezone.utc))}
+
+    def record_billing_email_attempt(
+        self,
+        entry_id: str,
+        attempted_at: str,
+        error: str | None = None,
+    ) -> None:
+        with self._lock:
+            entries = self._read_json(self.billing_path, {})
+            if not isinstance(entries, dict):
+                raise RuntimeError(f"Invalid website billing data in {self.billing_path}")
+            entry = entries.get(entry_id)
+            if not entry or not isinstance(entry.get("email_schedule"), dict):
+                return
+            entry["email_schedule"]["last_attempted_at"] = attempted_at
+            entry["email_schedule"]["notification_error"] = (
+                self._text(error, 300) if error else None
+            )
+            self._write_json(self.billing_path, entries)
+
     def stop_billing_entry(self, entry_id: str) -> dict | None:
         now = datetime.now(timezone.utc)
         with self._lock:
@@ -658,7 +722,8 @@ class FileStore:
             entry = entries.get(entry_id)
             if not entry:
                 return None
-            if not entry.get("ends_at"):
+            ends_at = parse_time(entry["ends_at"]) if entry.get("ends_at") else None
+            if ends_at is None or ends_at > now:
                 tracking = entry.get("tracking") or {}
                 stop_at = now
                 if tracking.get("last_check_at"):
@@ -698,10 +763,12 @@ class FileStore:
         recipient_email: str,
         remind_days_before: int = 15,
         reminder_time: str = "11:00",
+        provider: str | None = None,
+        provider_credentials_encrypted: str | None = None,
     ) -> dict:
         normalized_domain = self._text(domain, 253).strip().lower()
         registrar_name = self._text(registrar, 100).strip()
-        email = self._text(recipient_email, 254).strip()
+        email = self._text(recipient_email, 2000).strip()
         if not normalized_domain or not registrar_name or not email:
             raise ValueError("Domain, registrar, and client email are required")
         if not 0 <= remind_days_before <= 365:
@@ -719,6 +786,8 @@ class FileStore:
                 "id": uuid.uuid4().hex,
                 "domain": normalized_domain,
                 "registrar": registrar_name,
+                "provider": provider,
+                "provider_credentials_encrypted": provider_credentials_encrypted,
                 "recipient_email": email,
                 "remind_days_before": remind_days_before,
                 "reminder_time": reminder_time,
@@ -754,7 +823,7 @@ class FileStore:
             if not item:
                 return None
             if "recipient_email" in updates:
-                recipient = self._text(updates["recipient_email"], 254).strip()
+                recipient = self._text(updates["recipient_email"], 2000).strip()
                 if recipient != item.get("recipient_email"):
                     item["last_notified_expiry"] = None
                 item["recipient_email"] = recipient
@@ -762,6 +831,29 @@ class FileStore:
                 item["remind_days_before"] = int(updates["remind_days_before"])
             if "reminder_time" in updates:
                 item["reminder_time"] = self._text(updates["reminder_time"], 5).strip()
+            item["updated_at"] = datetime.now(timezone.utc).isoformat()
+            domains[domain_id] = item
+            self._write_json(self.domains_path, domains)
+            return dict(item)
+
+    def update_domain_credentials(
+        self,
+        domain_id: str,
+        provider: str,
+        registrar: str,
+        credentials_encrypted: str,
+    ) -> dict | None:
+        with self._lock:
+            domains = self._read_json(self.domains_path, {})
+            if not isinstance(domains, dict):
+                raise RuntimeError(f"Invalid domain data in {self.domains_path}")
+            item = domains.get(domain_id)
+            if not item:
+                return None
+            item["provider"] = provider
+            item["registrar"] = registrar
+            item["provider_credentials_encrypted"] = credentials_encrypted
+            item["lookup_error"] = None
             item["updated_at"] = datetime.now(timezone.utc).isoformat()
             domains[domain_id] = item
             self._write_json(self.domains_path, domains)

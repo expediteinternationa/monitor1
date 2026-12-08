@@ -12,6 +12,7 @@ import { SourcesStrip } from "./components/SourcesStrip";
 import { AlertsPanel } from "./components/AlertsPanel";
 import { InfrastructurePanel } from "./components/InfrastructurePanel";
 import { WebsiteBillingPanel } from "./components/WebsiteBillingPanel";
+import { DomainRenewalPanel } from "./components/DomainRenewalPanel";
 
 export default function App() {
   const [tab, setTab] = useState("overview");
@@ -44,6 +45,7 @@ export default function App() {
         {tab === "traffic" && <TrafficSection />}
         {tab === "alerts" && <AlertsPanel />}
         {tab === "billing" && <WebsiteBillingPanel />}
+        {tab === "domains" && <DomainRenewalPanel />}
         {tab === "setup" && <SetupPanel sources={sources} onChange={refreshSources} />}
       </main>
       <Toaster theme="light" />

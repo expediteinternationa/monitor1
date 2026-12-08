@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { Activity, Clipboard, X } from "lucide-react";
+import { Activity, Clipboard, FileText, Info, X } from "lucide-react";
 import { api, fmtBytes } from "../lib/api";
 import { ContainerControls } from "./ContainerControls";
+import { ContainerFiles } from "./ContainerFiles";
 
 export function ContainerDetail({ container, onClose, onRefresh }) {
   const [logs, setLogs] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [view, setView] = useState("details");
 
   useEffect(() => {
     if (!container) return undefined;
@@ -26,6 +28,11 @@ export function ContainerDetail({ container, onClose, onRefresh }) {
         <div><p className="font-mono text-[10px] uppercase tracking-[0.18em] text-cyan-300">{container.source_name || "Docker host"}</p><h2 id="container-detail-title" className="mt-1 break-all font-display text-2xl font-semibold text-slate-100">{container.name}</h2><p className="mt-1 break-all font-mono text-xs text-slate-500">{container.image || container.id}</p></div>
         <button onClick={onClose} aria-label="Close container details" className="rounded-lg p-2 text-slate-500 hover:bg-white/5 hover:text-white"><X size={18} /></button>
       </header>
+      <nav aria-label="Container detail sections" className="flex gap-2 border-b border-[#232834] px-5 py-3">
+        <button type="button" onClick={() => setView("details")} className={`flex items-center gap-1.5 rounded-md px-3 py-2 text-xs ${view === "details" ? "bg-cyan-500/10 text-cyan-300" : "text-slate-400 hover:bg-white/5"}`}><Info size={13} />Details</button>
+        <button type="button" onClick={() => setView("files")} className={`flex items-center gap-1.5 rounded-md px-3 py-2 text-xs ${view === "files" ? "bg-cyan-500/10 text-cyan-300" : "text-slate-400 hover:bg-white/5"}`}><FileText size={13} />Files</button>
+      </nav>
+      {view === "files" ? <ContainerFiles container={container} /> : <>
       <div className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3">
         {[["State", container.state || "unknown"], ["CPU", `${Number(container.cpu || 0).toFixed(1)}%`], ["Memory", `${fmtBytes(container.mem_used || 0)} / ${memoryLimit}`]].map(([label, value]) => <div key={label} className="rounded-lg border border-[#232834] bg-[#11141a] p-3"><p className="font-mono text-[10px] uppercase tracking-wider text-slate-500">{label}</p><p className="mt-1 truncate font-mono text-sm text-slate-200">{value}</p></div>)}
       </div>
@@ -50,6 +57,7 @@ export function ContainerDetail({ container, onClose, onRefresh }) {
       <div className="m-5 mt-3 min-h-0 flex-1 overflow-auto rounded-lg border border-[#232834] bg-[#080a0d] p-4">
         {error ? <p className="text-sm text-rose-300">{error}</p> : <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-5 text-slate-400">{logs || "Loading container logs…"}</pre>}
       </div>
+      </>}
     </section>
   </div>;
 }

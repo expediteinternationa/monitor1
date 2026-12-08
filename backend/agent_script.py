@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Docker Monitor agent: reports container + host stats every INTERVAL seconds. Stdlib only.
-import http.client, json, os, re, socket, socket as _s, ssl, threading, time, urllib.error, urllib.request
+import http.client, io, json, os, posixpath, re, socket, socket as _s, ssl, stat, tarfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 
 def normalize_api_url(value):
@@ -17,6 +17,7 @@ INTERVAL = int(os.environ.get("DM_INTERVAL", "15"))
 SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 PROC = os.environ.get("PROC_ROOT", "/proc")
 TLS_CONTEXT = ssl.create_default_context(cafile=os.environ.get("DM_CA_CERT") or None)
+MAX_CONTAINER_ARCHIVE_BYTES = 5 * 1024 * 1024
 API_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     urllib.request.HTTPSHandler(context=TLS_CONTEXT),
@@ -33,13 +34,16 @@ class UnixConn(http.client.HTTPConnection):
         self.sock.connect(SOCK)
 
 
-def draw(method, path, timeout=15):
+def draw(method, path, timeout=15, body=None, content_type=None, max_bytes=None):
     c = UnixConn()
     c.timeout = timeout
-    c.request(method, path)
+    headers = {"Content-Type": content_type} if content_type else {}
+    c.request(method, path, body=body, headers=headers)
     r = c.getresponse()
-    data = r.read()
+    data = r.read(max_bytes + 1 if max_bytes else None)
     c.close()
+    if max_bytes and len(data) > max_bytes:
+        raise ValueError("Container archive is too large; browse a narrower directory")
     return r.status, data
 
 
@@ -56,6 +60,146 @@ def demux(raw):
         out.append(raw[i + 8:i + 8 + size])
         i += 8 + size
     return b"".join(out).decode("utf-8", "replace")
+
+
+def normalized_container_path(value):
+    if not isinstance(value, str) or not value.startswith("/") or "\0" in value or \
+            len(value) > 1024 or ".." in value.split("/"):
+        raise ValueError("Invalid absolute container path")
+    return posixpath.normpath(value)
+
+
+def archive_members(cid, path):
+    encoded_path = urllib.parse.urlencode({"path": path})
+    status, data = draw(
+        "GET",
+        f"/containers/{cid}/archive?{encoded_path}",
+        max_bytes=MAX_CONTAINER_ARCHIVE_BYTES,
+    )
+    if status != 200:
+        raise RuntimeError(f"Docker returned HTTP {status} while reading container files")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            return archive.getmembers()
+    except tarfile.TarError as error:
+        raise RuntimeError("Docker returned an invalid file archive") from error
+
+
+def relative_archive_name(name, requested_path):
+    candidate = name.removeprefix("./").lstrip("/")
+    prefix = requested_path.strip("/")
+    if prefix and candidate.startswith(prefix + "/"):
+        return candidate[len(prefix) + 1:]
+    if prefix and candidate == prefix:
+        return ""
+    return candidate
+
+
+def list_container_files(cid, path):
+    members = archive_members(cid, path)
+    if any(member.isfile() and
+           member.name.removeprefix("./").lstrip("/") == path.strip("/")
+           for member in members):
+        raise ValueError("The requested container path is not a directory")
+    entries = {}
+    for member in members:
+        relative = relative_archive_name(member.name, path)
+        if not relative:
+            continue
+        name, separator, _ = relative.partition("/")
+        if not name or name in {".", ".."}:
+            continue
+        if separator:
+            entries[name] = {"name": name, "type": "directory", "size": 0}
+        else:
+            kind = "directory" if member.isdir() else "symlink" if member.issym() or member.islnk() \
+                else "file" if member.isfile() else "other"
+            entries[name] = {"name": name, "type": kind, "size": member.size}
+    ordered = sorted(
+        entries.values(),
+        key=lambda item: (item["type"] != "directory", item["name"].lower()),
+    )
+    result = {"entries": ordered[:100], "truncated": len(ordered) > 100}
+    while result["entries"] and len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 28_000:
+        result["entries"].pop()
+        result["truncated"] = True
+    return result
+
+
+def read_container_file(cid, path):
+    target = posixpath.basename(path)
+    status, data = draw(
+        "GET",
+        f"/containers/{cid}/archive?{urllib.parse.urlencode({'path': path})}",
+        max_bytes=MAX_CONTAINER_ARCHIVE_BYTES,
+    )
+    if status != 200:
+        raise RuntimeError(f"Docker returned HTTP {status} while reading the file")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+        member = next((item for item in archive.getmembers() if item.isfile() and
+                       (item.name.removeprefix("./").lstrip("/") == path.strip("/") or
+                        posixpath.basename(item.name) == target)), None)
+        if member is None or member.size > 16 * 1024:
+            raise ValueError("Only existing files up to 16 KB can be previewed")
+        content = (archive.extractfile(member) or io.BytesIO()).read(16 * 1024 + 1)
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("Only UTF-8 text files can be previewed") from error
+    if len(content) > 16 * 1024 or "\0" in text:
+        raise ValueError("Binary files or files larger than 16 KB cannot be previewed")
+    return {"content": text}
+
+
+def write_container_file(cid, path, content):
+    encoded = content.encode("utf-8")
+    if len(encoded) > 16 * 1024 or "\0" in content:
+        raise ValueError("Text file writes are limited to 16 KB")
+    query = urllib.parse.urlencode({"path": path})
+    status, data = draw(
+        "GET",
+        f"/containers/{cid}/archive?{query}",
+        max_bytes=MAX_CONTAINER_ARCHIVE_BYTES,
+    )
+    if status != 200:
+        raise RuntimeError(f"Docker returned HTTP {status} while checking the file")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+        member = next((item for item in archive.getmembers() if item.isfile() and
+                       (item.name.removeprefix("./").lstrip("/") == path.strip("/") or
+                        posixpath.basename(item.name) == posixpath.basename(path))), None)
+        if member is None or member.size > 16 * 1024:
+            raise ValueError("Only existing files up to 16 KB can be edited")
+        original = (archive.extractfile(member) or io.BytesIO()).read()
+        try:
+            original_text = original.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("Only UTF-8 text files can be edited") from error
+        if "\0" in original_text:
+            raise ValueError("Binary files cannot be edited")
+        mode, mtime = member.mode, member.mtime
+        uid, gid, uname, gname = member.uid, member.gid, member.uname, member.gname
+    payload = io.BytesIO()
+    replacement = tarfile.TarInfo(posixpath.basename(path))
+    replacement.size = len(encoded)
+    replacement.mode = mode
+    replacement.mtime = mtime
+    replacement.uid = uid
+    replacement.gid = gid
+    replacement.uname = uname
+    replacement.gname = gname
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        archive.addfile(replacement, io.BytesIO(encoded))
+    parent = posixpath.dirname(path) or "/"
+    status, data = draw(
+        "PUT",
+        f"/containers/{cid}/archive?{urllib.parse.urlencode({'path': parent})}",
+        body=payload.getvalue(),
+        content_type="application/x-tar",
+        max_bytes=MAX_CONTAINER_ARCHIVE_BYTES,
+    )
+    if status not in (200, 201):
+        raise RuntimeError(f"Docker returned HTTP {status} while writing the file")
+    return {"ok": True}
 
 
 def api(method, path, body=None):
@@ -79,12 +223,22 @@ def api(method, path, body=None):
 def run_command(cmd):
     cid, action = cmd["container_id"], cmd["action"]
     try:
-        if action not in {"logs", "start", "stop", "restart"} or not re.fullmatch(r"[a-fA-F0-9]{12,64}", cid):
+        if action not in {"logs", "start", "stop", "restart", "files-list", "files-read", "files-write"} or \
+                not re.fullmatch(r"[a-fA-F0-9]{12,64}", cid):
             raise ValueError("Unsupported container command")
         if action == "logs":
             tail = max(1, min(int(cmd.get("tail") or 100), 1000))
             status, data = draw("GET", f"/containers/{cid}/logs?stdout=1&stderr=1&timestamps=1&tail={tail}")
             ok, out = status == 200, demux(data)
+        elif action.startswith("files-"):
+            path = normalized_container_path(cmd.get("path"))
+            if action == "files-list":
+                result = list_container_files(cid, path)
+            elif action == "files-read":
+                result = read_container_file(cid, path)
+            else:
+                result = write_container_file(cid, path, cmd.get("content") or "")
+            ok, out = True, json.dumps(result, ensure_ascii=False)
         else:
             q = "" if action == "start" else "?t=10"
             status, data = draw("POST", f"/containers/{cid}/{action}{q}", timeout=60)

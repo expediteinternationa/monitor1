@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import json
 import logging
 import math
@@ -17,7 +18,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from docker_utils import docker_action, docker_logs, is_monitor_container, poll_docker
+from docker_utils import (
+    MAX_CONTAINER_FILE_BYTES,
+    docker_action,
+    docker_list_files,
+    docker_logs,
+    docker_read_text_file,
+    docker_write_text_file,
+    is_monitor_container,
+    normalize_container_path,
+    poll_docker,
+)
 from domain_monitor import (
     DomainMonitorError,
     configured_expiry_api_registrars,
@@ -25,10 +36,18 @@ from domain_monitor import (
     expiry_api_config,
     lookup_expiry_date,
     lookup_domain_resources,
+    registrar_api_config,
     send_email,
     smtp_configured,
     validate_email,
+    validate_email_list,
     normalize_domain,
+)
+from credential_store import (
+    CredentialStoreError,
+    credentials_key_configured,
+    decrypt_credentials,
+    encrypt_credentials,
 )
 from file_store import file_store, parse_time
 from gcp_inventory import GcpInventoryError, list_gcp_firewalls, list_gcp_instances
@@ -67,6 +86,7 @@ SUBSCRIPTION_REMINDER_HOUR, SUBSCRIPTION_REMINDER_MINUTE = _parse_subscription_r
 _snapshot = {"host": {}, "containers": [], "updated_at": None, "error": None}
 _domain_check_locks: dict[str, asyncio.Lock] = {}
 _domain_schedule_changed = asyncio.Event()
+_billing_schedule_changed = asyncio.Event()
 _monitor_started_at = datetime.now(timezone.utc)
 
 
@@ -116,6 +136,12 @@ class WebsiteBillingCreate(BaseModel):
     ends_at: datetime | None = None
     hourly_rate: float = Field(gt=0, le=1_000_000_000)
     currency: Literal["INR", "USD", "EUR", "GBP", "AUD", "CAD", "SGD"] = "INR"
+    reminder_frequency: Literal["daily", "weekly", "every_15_days", "monthly"] | None = None
+    reminder_time: str = Field(
+        default="11:00",
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
+    reminder_recipients: str = Field(default="", max_length=2000)
 
 
 class WebsiteBillingBackfill(BaseModel):
@@ -123,10 +149,33 @@ class WebsiteBillingBackfill(BaseModel):
     downtime_hours: float = Field(default=0, ge=0, le=100_000)
 
 
+class WebsiteBillingAmount(BaseModel):
+    amount: float = Field(gt=0, le=1_000_000_000)
+
+
+class WebsiteBillingSchedule(BaseModel):
+    frequency: Literal["daily", "weekly", "every_15_days", "monthly"] | None
+    reminder_time: str = Field(
+        default="11:00",
+        pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
+    )
+    recipients: str = Field(default="", max_length=2000)
+
+
+class BillingEmailRequest(BaseModel):
+    recipients: str = Field(min_length=1, max_length=2000)
+
+
 class DomainCreate(BaseModel):
     domain: str = Field(min_length=1, max_length=253)
-    registrar: str = Field(min_length=1, max_length=100)
-    recipient_email: str = Field(min_length=1, max_length=254)
+    registrar: str = Field(default="", max_length=100)
+    provider: Literal["godaddy", "cloudflare", "configured"] = "configured"
+    api_key: str | None = Field(default=None, max_length=512)
+    api_secret: str | None = Field(default=None, max_length=512)
+    account_id: str | None = Field(default=None, max_length=128)
+    zone_id: str | None = Field(default=None, max_length=128)
+    api_token: str | None = Field(default=None, max_length=512)
+    recipient_email: str = Field(min_length=1, max_length=2000)
     remind_days_before: int = Field(default=15, ge=0, le=365)
     reminder_time: str = Field(
         default=SUBSCRIPTION_REMINDER_TIME,
@@ -135,12 +184,26 @@ class DomainCreate(BaseModel):
 
 
 class DomainUpdate(BaseModel):
-    recipient_email: str | None = Field(default=None, max_length=254)
+    recipient_email: str | None = Field(default=None, max_length=2000)
     remind_days_before: int | None = Field(default=None, ge=0, le=365)
     reminder_time: str | None = Field(
         default=None,
         pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$",
     )
+
+
+class DomainCredentialsUpdate(BaseModel):
+    provider: Literal["godaddy", "cloudflare"]
+    api_key: str | None = Field(default=None, max_length=512)
+    api_secret: str | None = Field(default=None, max_length=512)
+    account_id: str | None = Field(default=None, max_length=128)
+    zone_id: str | None = Field(default=None, max_length=128)
+    api_token: str | None = Field(default=None, max_length=512)
+
+
+class ContainerFileWrite(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    content: str = Field(max_length=MAX_CONTAINER_FILE_BYTES)
 
 
 _default_alert_settings = {
@@ -552,6 +615,113 @@ def _website_billing_details(site_id: str) -> str | None:
     return "\n".join(lines)
 
 
+def _billing_email_content(entry: dict) -> tuple[str, str]:
+    subject = f"Website billing statement: {entry['website_name']}"
+    lines = [
+        f"Website: {entry['website_name']}",
+        f"URL: {entry['website_url']}",
+        f"Billing started: {entry['starts_at']}",
+        f"Billing ended: {entry.get('ends_at') or 'Ongoing'}",
+        f"Live time: {entry['live_hours']:.2f} hours",
+        f"Downtime: {entry['downtime_hours']:.2f} hours",
+        f"Hourly rate: {entry['currency']} {entry['hourly_rate']:.2f}",
+        f"Previous amount: {entry['currency']} {entry.get('previous_amount', 0):.2f}",
+        f"Estimated payable: {entry['currency']} {entry['amount']:.2f}",
+    ]
+    return subject, "\n".join(lines)
+
+
+async def _send_billing_email(entry: dict, recipients: str | list[str]) -> list[str]:
+    validated = validate_email_list(recipients)
+    subject, body = _billing_email_content(entry)
+    await asyncio.to_thread(send_email, validated, subject, body)
+    return validated
+
+
+def next_billing_reminder_at(entry: dict, after: datetime | None = None) -> datetime:
+    schedule = entry.get("email_schedule") or {}
+    frequency = schedule.get("frequency")
+    if frequency not in {"daily", "weekly", "every_15_days", "monthly"}:
+        raise ValueError("A valid billing email frequency is required")
+    hour, minute = _parse_subscription_reminder_time(schedule.get("time", "11:00"))
+    anchor = parse_time(entry["starts_at"]).astimezone(SUBSCRIPTION_REMINDER_TIMEZONE)
+    anchor = anchor.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    reference = (after or parse_time(entry["starts_at"])).astimezone(
+        SUBSCRIPTION_REMINDER_TIMEZONE
+    )
+    if frequency == "monthly":
+        month_offset = max(0, (reference.year - anchor.year) * 12 + reference.month - anchor.month)
+        for offset in range(month_offset, month_offset + 3):
+            month_index = anchor.month - 1 + offset
+            year = anchor.year + month_index // 12
+            month = month_index % 12 + 1
+            day = min(anchor.day, calendar.monthrange(year, month)[1])
+            candidate = anchor.replace(year=year, month=month, day=day)
+            if candidate > reference:
+                return candidate
+        raise ValueError("Unable to calculate the next monthly reminder")
+
+    interval_days = {
+        "daily": 1,
+        "weekly": 7,
+        "every_15_days": 15,
+    }[frequency]
+    interval = timedelta(days=interval_days)
+    elapsed = (reference - anchor).total_seconds()
+    occurrence = max(0, math.floor(elapsed / interval.total_seconds()) + 1)
+    candidate = anchor + occurrence * interval
+    while candidate <= reference:
+        candidate += interval
+    return candidate
+
+
+async def billing_reminder_loop():
+    while True:
+        _billing_schedule_changed.clear()
+        now_utc = datetime.now(timezone.utc)
+        candidates = []
+        due = []
+        for entry in file_store.billing_entries():
+            schedule = entry.get("email_schedule") or {}
+            if not entry["active"] or not schedule.get("frequency"):
+                continue
+            previous_attempt = schedule.get("last_attempted_at")
+            after = parse_time(previous_attempt) if previous_attempt else parse_time(entry["starts_at"])
+            next_run = next_billing_reminder_at(entry, after)
+            candidates.append(next_run)
+            if next_run <= now_utc.astimezone(SUBSCRIPTION_REMINDER_TIMEZONE):
+                due.append((entry, next_run))
+
+        for entry, scheduled_at in due:
+            error = None
+            try:
+                await _send_billing_email(
+                    entry,
+                    (entry.get("email_schedule") or {}).get("recipients", ""),
+                )
+            except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+                error = str(exc)[:300] or exc.__class__.__name__
+                logger.warning(
+                    "Scheduled billing email failed for %s: %s",
+                    entry["website_name"],
+                    error,
+                )
+            file_store.record_billing_email_attempt(
+                entry["id"],
+                scheduled_at.astimezone(timezone.utc).isoformat(),
+                error,
+            )
+
+        delay = 60.0
+        if candidates:
+            next_run = min(candidates)
+            delay = min(delay, max(0.0, (next_run - datetime.now(timezone.utc)).total_seconds()))
+        try:
+            await asyncio.wait_for(_billing_schedule_changed.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def evaluate_website_alerts(site: dict, result: dict, consecutive_failures: int):
     site_id = site["id"]
     site_name = site["name"]
@@ -776,6 +946,117 @@ async def check_domain_renewal(domain: dict, *, send_reminders: bool = False):
         )
 
 
+def _domain_provider_configs(domain: dict):
+    provider = domain.get("provider")
+    if not provider or provider == "configured":
+        return None, None
+    encrypted = domain.get("provider_credentials_encrypted")
+    if not encrypted:
+        raise DomainMonitorError(f"Add {domain['registrar']} API credentials for this domain")
+    try:
+        credentials = decrypt_credentials(encrypted)
+    except CredentialStoreError as exc:
+        raise DomainMonitorError(str(exc)) from exc
+    if provider == "godaddy":
+        api_key = credentials.get("api_key", "").strip()
+        api_secret = credentials.get("api_secret", "").strip()
+        if not api_key or not api_secret:
+            raise DomainMonitorError("GoDaddy API key and secret are required")
+        profile = {
+            "auth_header": "Authorization",
+            "auth_value": f"sso-key {api_key}:{api_secret}",
+            "expiry": {
+                "url_template": "https://api.godaddy.com/v1/domains/{domain}",
+                "date_path": "expires",
+            },
+            "dns": {
+                "url_template": "https://api.godaddy.com/v1/domains/{domain}/records",
+                "fields": {
+                    "type": "type",
+                    "name": "name",
+                    "value": "data",
+                    "ttl": "ttl",
+                },
+            },
+            "nameservers": {
+                "url_template": "https://api.godaddy.com/v1/domains/{domain}",
+                "path": "nameServers",
+            },
+            "subscriptions": {
+                "url_template": "https://api.godaddy.com/v1/subscriptions",
+                "items_path": "subscriptions",
+                "match_path": "label",
+                "match_mode": "domain_or_email",
+                "date_path": "expiresAt",
+                "id_path": "subscriptionId",
+                "name_path": "product.label",
+                "status_path": "status",
+                "ignored_statuses": ["FREEMIUM"],
+            },
+        }
+    elif provider == "cloudflare":
+        account_id = credentials.get("account_id", "").strip()
+        zone_id = credentials.get("zone_id", "").strip()
+        api_token = credentials.get("api_token", "").strip()
+        if not account_id or not zone_id or not api_token:
+            raise DomainMonitorError(
+                "Cloudflare account ID, zone ID, and API token are required"
+            )
+        profile = {
+            "auth_header": "Authorization",
+            "auth_value": f"Bearer {api_token}",
+            "zone_id_by_domain": {domain["domain"]: zone_id},
+            "expiry": {
+                "url_template": (
+                    "https://api.cloudflare.com/client/v4/accounts/"
+                    f"{account_id}/registrar/registrations/{{domain}}"
+                ),
+                "date_path": "result.expires_at",
+            },
+            "dns": {
+                "url_template": (
+                    "https://api.cloudflare.com/client/v4/zones/"
+                    "{zone_id}/dns_records"
+                ),
+                "items_path": "result",
+                "fields": {
+                    "type": "type",
+                    "name": "name",
+                    "value": "content",
+                    "ttl": "ttl",
+                },
+            },
+            "nameservers": {
+                "url_template": (
+                    "https://api.cloudflare.com/client/v4/zones/{zone_id}"
+                ),
+                "path": "result.name_servers",
+            },
+        }
+    else:
+        raise DomainMonitorError("Unsupported registrar credential type")
+
+    environment = {
+        "DOMAIN_EXPIRY_PROVIDERS_JSON": json.dumps({domain["registrar"]: profile})
+    }
+    return (
+        expiry_api_config(environment, domain["registrar"]),
+        registrar_api_config(environment, domain["registrar"]),
+    )
+
+
+def _domain_public_record(domain: dict) -> dict:
+    return {
+        key: value
+        for key, value in domain.items()
+        if key != "provider_credentials_encrypted"
+    } | {
+        "credentials_configured": bool(
+            domain.get("provider_credentials_encrypted")
+        ) or domain.get("provider") == "configured",
+    }
+
+
 async def _check_domain_renewal_locked(
     domain: dict,
     *,
@@ -783,17 +1064,18 @@ async def _check_domain_renewal_locked(
 ):
     domain_id = domain["id"]
     try:
-        expiry = await lookup_expiry_date(
-            domain["domain"],
-            registrar=domain["registrar"],
-        )
+        expiry_config, resource_config = _domain_provider_configs(domain)
+        expiry_kwargs = {"registrar": domain["registrar"]}
+        if expiry_config:
+            expiry_kwargs["config"] = expiry_config
+        expiry = await lookup_expiry_date(domain["domain"], **expiry_kwargs)
     except DomainMonitorError as exc:
         file_store.record_domain_check(domain_id, error=str(exc))
         logger.warning("Domain expiry check failed for %s: %s", domain["domain"], exc)
-        resources = await lookup_domain_resources(
-            domain["domain"],
-            registrar=domain["registrar"],
-        )
+        resource_kwargs = {"registrar": domain["registrar"]}
+        if resource_config:
+            resource_kwargs["config"] = resource_config
+        resources = await lookup_domain_resources(domain["domain"], **resource_kwargs)
         current = file_store.record_domain_resources(domain_id, resources)
         if current and send_reminders:
             await _check_domain_subscription_reminders(current)
@@ -803,10 +1085,10 @@ async def _check_domain_renewal_locked(
     current = file_store.record_domain_check(domain_id, expiry_date=expiry_text)
     if not current:
         return
-    resources = await lookup_domain_resources(
-        domain["domain"],
-        registrar=domain["registrar"],
-    )
+    resource_kwargs = {"registrar": domain["registrar"]}
+    if resource_config:
+        resource_kwargs["config"] = resource_config
+    resources = await lookup_domain_resources(domain["domain"], **resource_kwargs)
     current = file_store.record_domain_resources(domain_id, resources) or current
     if send_reminders:
         await _check_domain_subscription_reminders(current)
@@ -897,7 +1179,7 @@ async def _check_domain_subscription_reminders(domain: dict):
             )
             continue
         try:
-            recipient = validate_email(domain.get("recipient_email", ""))
+            recipient = validate_email_list(domain.get("recipient_email", ""))
         except DomainMonitorError as exc:
             file_store.record_domain_subscription_notification_error(
                 domain["id"],
@@ -926,7 +1208,12 @@ async def _check_domain_subscription_reminders(domain: dict):
             "is within its configured reminder window.\n"
         )
         try:
-            await asyncio.to_thread(send_email, recipient, subject, body)
+            await asyncio.to_thread(
+                send_email,
+                recipient[0] if len(recipient) == 1 else recipient,
+                subject,
+                body,
+            )
         except (DomainMonitorError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
             error = str(exc)[:200] or exc.__class__.__name__
             logger.warning(
@@ -1018,6 +1305,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(fleet_source_alert_loop()),
         asyncio.create_task(gcp_vm_alert_loop()),
         asyncio.create_task(domain_renewal_loop()),
+        asyncio.create_task(billing_reminder_loop()),
     ]
     try:
         yield
@@ -1320,10 +1608,11 @@ async def agent_report(body: AgentReport, x_agent_token: str | None = Header(def
 @app.get("/api/agent/commands")
 async def agent_commands(x_agent_token: str | None = Header(default=None)):
     agent_id = _require_agent(x_agent_token)
-    return [
-        {key: command[key] for key in ("id", "container_id", "action", "tail")}
-        for command in file_store.claim_agent_commands(agent_id)
-    ]
+    return [{
+        key: command[key]
+        for key in ("id", "container_id", "action", "tail", "path", "content")
+        if key in command
+    } for command in file_store.claim_agent_commands(agent_id)]
 
 
 @app.post("/api/agent/commands/{command_id}/result")
@@ -1356,16 +1645,47 @@ async def list_domains():
                 ).days
             except (KeyError, TypeError, ValueError):
                 subscription["days_remaining"] = None
-        result.append(domain)
+        result.append(_domain_public_record(domain))
     return result
+
+
+def _domain_credentials(provider: str, body) -> dict[str, str]:
+    if provider == "godaddy":
+        api_key = (body.api_key or "").strip()
+        api_secret = (body.api_secret or "").strip()
+        if not api_key or not api_secret:
+            raise DomainMonitorError("Enter both the GoDaddy API key and secret")
+        if any(ord(char) < 32 or ord(char) == 127 for char in api_key + api_secret):
+            raise DomainMonitorError("GoDaddy credentials contain invalid characters")
+        return {"api_key": api_key, "api_secret": api_secret}
+    account_id = (body.account_id or "").strip()
+    zone_id = (body.zone_id or "").strip()
+    api_token = (body.api_token or "").strip()
+    cloudflare_id_pattern = r"^[A-Fa-f0-9]{32}$"
+    if not re.fullmatch(cloudflare_id_pattern, account_id):
+        raise DomainMonitorError("Enter a valid 32-character Cloudflare account ID")
+    if not re.fullmatch(cloudflare_id_pattern, zone_id):
+        raise DomainMonitorError("Enter a valid 32-character Cloudflare zone ID")
+    if not api_token or any(ord(char) < 32 or ord(char) == 127 for char in api_token):
+        raise DomainMonitorError("Enter a valid Cloudflare API token")
+    return {
+        "account_id": account_id,
+        "zone_id": zone_id,
+        "api_token": api_token,
+    }
 
 
 @app.post("/api/domains")
 async def add_domain(body: DomainCreate):
     try:
         domain = normalize_domain(body.domain)
-        recipient = validate_email(body.recipient_email)
+        recipient = "; ".join(validate_email_list(body.recipient_email))
         registrar = body.registrar.strip()
+        credentials_encrypted = None
+        if body.provider in {"godaddy", "cloudflare"}:
+            registrar = "GoDaddy" if body.provider == "godaddy" else "Cloudflare"
+            credentials = _domain_credentials(body.provider, body)
+            credentials_encrypted = encrypt_credentials(credentials)
         if not registrar:
             raise DomainMonitorError("Registrar is required")
         domain_record = file_store.add_domain(
@@ -1374,15 +1694,45 @@ async def add_domain(body: DomainCreate):
             recipient,
             body.remind_days_before,
             body.reminder_time,
+            provider=body.provider,
+            provider_credentials_encrypted=credentials_encrypted,
         )
         _domain_schedule_changed.set()
         await check_domain_renewal(domain_record)
-        return next(
+        saved = next(
             (item for item in file_store.domains() if item["id"] == domain_record["id"]),
             domain_record,
         )
-    except (DomainMonitorError, ValueError) as exc:
+        return _domain_public_record(saved)
+    except (CredentialStoreError, DomainMonitorError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/domains/{domain_id}/credentials")
+async def update_domain_credentials(domain_id: str, body: DomainCredentialsUpdate):
+    if not re.fullmatch(r"[a-f0-9]{32}", domain_id):
+        raise HTTPException(400, "Invalid domain ID")
+    try:
+        credentials = _domain_credentials(body.provider, body)
+        encrypted = encrypt_credentials(credentials)
+        registrar = "GoDaddy" if body.provider == "godaddy" else "Cloudflare"
+        updated = file_store.update_domain_credentials(
+            domain_id,
+            body.provider,
+            registrar,
+            encrypted,
+        )
+    except (CredentialStoreError, DomainMonitorError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not updated:
+        raise HTTPException(404, "Domain not found")
+    _domain_schedule_changed.set()
+    await check_domain_renewal(updated)
+    saved = next(
+        (item for item in file_store.domains() if item["id"] == domain_id),
+        updated,
+    )
+    return _domain_public_record(saved)
 
 
 @app.put("/api/domains/{domain_id}")
@@ -1398,7 +1748,9 @@ async def update_domain(domain_id: str, body: DomainUpdate):
         raise HTTPException(400, "Reminder time cannot be null")
     try:
         if "recipient_email" in updates:
-            updates["recipient_email"] = validate_email(updates["recipient_email"] or "")
+            updates["recipient_email"] = "; ".join(
+                validate_email_list(updates["recipient_email"] or "")
+            )
         updated = file_store.update_domain(domain_id, updates)
     except (DomainMonitorError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -1406,7 +1758,7 @@ async def update_domain(domain_id: str, body: DomainUpdate):
         raise HTTPException(404, "Domain not found")
     if "reminder_time" in updates:
         _domain_schedule_changed.set()
-    return updated
+    return _domain_public_record(updated)
 
 
 @app.delete("/api/domains/{domain_id}")
@@ -1457,15 +1809,51 @@ async def create_website_billing(body: WebsiteBillingCreate):
     if site is None:
         raise HTTPException(404, "Monitored website not found")
     try:
-        return file_store.create_billing_entry(
+        schedule = None
+        if body.reminder_frequency:
+            schedule = {
+                "frequency": body.reminder_frequency,
+                "time": body.reminder_time,
+                "recipients": "; ".join(validate_email_list(body.reminder_recipients)),
+                "last_attempted_at": None,
+                "notification_error": None,
+            }
+        entry = file_store.create_billing_entry(
             site,
             body.starts_at.isoformat(),
             body.ends_at.isoformat() if body.ends_at else None,
             body.hourly_rate,
             body.currency,
+            email_schedule=schedule,
         )
-    except ValueError as exc:
+        if schedule:
+            _billing_schedule_changed.set()
+        return entry
+    except (DomainMonitorError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/billing/{entry_id}/schedule")
+async def update_website_billing_schedule(entry_id: str, body: WebsiteBillingSchedule):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    try:
+        schedule = None
+        if body.frequency:
+            schedule = {
+                "frequency": body.frequency,
+                "time": body.reminder_time,
+                "recipients": "; ".join(validate_email_list(body.recipients)),
+                "last_attempted_at": None,
+                "notification_error": None,
+            }
+        entry = file_store.update_billing_schedule(entry_id, schedule)
+    except DomainMonitorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if entry is None:
+        raise HTTPException(404, "Billing entry not found")
+    _billing_schedule_changed.set()
+    return entry
 
 
 @app.post("/api/billing/{entry_id}/backfill")
@@ -1481,14 +1869,57 @@ async def backfill_website_billing(entry_id: str, body: WebsiteBillingBackfill):
     return entry
 
 
-@app.post("/api/billing/{entry_id}/stop")
-async def stop_website_billing(entry_id: str):
+@app.post("/api/billing/{entry_id}/previous-amount")
+async def add_website_billing_previous_amount(entry_id: str, body: WebsiteBillingAmount):
     if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
         raise HTTPException(400, "Invalid billing entry ID")
-    entry = file_store.stop_billing_entry(entry_id)
+    try:
+        entry = file_store.add_billing_previous_amount(entry_id, body.amount)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if entry is None:
         raise HTTPException(404, "Billing entry not found")
     return entry
+
+
+@app.post("/api/billing/{entry_id}/email")
+async def send_website_billing_email(entry_id: str, body: BillingEmailRequest):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    entry = next((row for row in file_store.billing_entries() if row["id"] == entry_id), None)
+    if entry is None:
+        raise HTTPException(404, "Billing entry not found")
+    try:
+        sent_to = await _send_billing_email(entry, body.recipients)
+    except DomainMonitorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+        raise HTTPException(502, f"Could not send billing email: {str(exc)[:200]}") from exc
+    return {"ok": True, "sent_to": sent_to}
+
+
+@app.post("/api/billing/{entry_id}/stop")
+async def stop_website_billing(entry_id: str, body: BillingEmailRequest):
+    if not re.fullmatch(r"[a-f0-9]{32}", entry_id):
+        raise HTTPException(400, "Invalid billing entry ID")
+    try:
+        recipients = validate_email_list(body.recipients)
+    except DomainMonitorError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    entry = file_store.stop_billing_entry(entry_id)
+    if entry is None:
+        raise HTTPException(404, "Billing entry not found")
+    _billing_schedule_changed.set()
+    try:
+        sent_to = await _send_billing_email(entry, recipients)
+    except DomainMonitorError as exc:
+        raise HTTPException(502, f"Billing stopped, but email was not sent: {exc}") from exc
+    except (OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+        raise HTTPException(
+            502,
+            f"Billing stopped, but email was not sent: {str(exc)[:200]}",
+        ) from exc
+    return {"entry": entry, "sent_to": sent_to}
 
 
 @app.delete("/api/billing/{entry_id}")
@@ -1545,6 +1976,115 @@ async def container_logs(key: str, tail: int = Query(100, ge=1, le=1000)):
     except Exception as exc:
         raise HTTPException(502, f"Could not read container logs: {exc}") from exc
     return {"logs": logs}
+
+
+def _container_for_file_access(key: str) -> dict:
+    container = _find_container(key)
+    if not container:
+        raise HTTPException(404, "Container not found")
+    if container.get("read_only") or is_monitor_container(container):
+        raise HTTPException(403, "Monitoring containers cannot be browsed or edited")
+    if container.get("source_id", "").startswith("agent-") and not container.get("source_online"):
+        raise HTTPException(503, "The production agent is offline")
+    return container
+
+
+async def _run_container_file_command(
+    container: dict,
+    action: str,
+    path: str,
+    content: str | None = None,
+) -> dict:
+    agent_id = container["source_id"][len("agent-"):]
+    try:
+        command = file_store.create_agent_command(
+            agent_id,
+            container["id"],
+            action,
+            path=path,
+            content=content,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+    result = await _wait_for_agent_command(command["id"], agent_id)
+    try:
+        return json.loads(result.get("output") or "{}")
+    except json.JSONDecodeError as exc:
+        raise HTTPException(502, "The production agent returned invalid file data") from exc
+
+
+@app.get("/api/containers/{key}/files")
+async def list_container_files(key: str, path: str = Query("/")):
+    container = _container_for_file_access(key)
+    try:
+        normalized_path = normalize_container_path(path)
+        if container.get("source_id", "").startswith("agent-"):
+            result = await _run_container_file_command(container, "files-list", normalized_path)
+            return {"path": normalized_path, **result}
+        listing = await docker_list_files(DOCKER_API_URL, container["id"], normalized_path)
+        return {"path": normalized_path, **listing}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Could not list files in container %s: %s", container["name"], exc)
+        raise HTTPException(502, f"Could not list container files: {str(exc)[:200]}") from exc
+
+
+@app.get("/api/containers/{key}/file")
+async def read_container_file(key: str, path: str = Query(...)):
+    container = _container_for_file_access(key)
+    try:
+        normalized_path = normalize_container_path(path)
+        if container.get("source_id", "").startswith("agent-"):
+            result = await _run_container_file_command(container, "files-read", normalized_path)
+            content = result.get("content")
+            if not isinstance(content, str):
+                raise HTTPException(502, "The production agent returned invalid file content")
+            return {"path": normalized_path, "content": content}
+        content = await docker_read_text_file(DOCKER_API_URL, container["id"], normalized_path)
+        return {"path": normalized_path, "content": content}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Could not read file in container %s: %s", container["name"], exc)
+        raise HTTPException(502, f"Could not read container file: {str(exc)[:200]}") from exc
+
+
+@app.put("/api/containers/{key}/file")
+async def write_container_file(key: str, body: ContainerFileWrite):
+    container = _container_for_file_access(key)
+    try:
+        normalized_path = normalize_container_path(body.path)
+        if len(body.content.encode("utf-8")) > MAX_CONTAINER_FILE_BYTES or "\0" in body.content:
+            raise ValueError(f"Text file writes are limited to {MAX_CONTAINER_FILE_BYTES} UTF-8 bytes")
+        if container.get("source_id", "").startswith("agent-"):
+            await _run_container_file_command(
+                container,
+                "files-write",
+                normalized_path,
+                body.content,
+            )
+        else:
+            await docker_write_text_file(
+                DOCKER_API_URL,
+                container["id"],
+                normalized_path,
+                body.content,
+            )
+        return {"ok": True, "path": normalized_path}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Could not write file in container %s: %s", container["name"], exc)
+        raise HTTPException(502, f"Could not write container file: {str(exc)[:200]}") from exc
 
 
 @app.post("/api/containers/{key}/action")
@@ -1847,6 +2387,7 @@ async def settings():
         "domain_expiry_api_error": api_error,
         "smtp_configured": smtp_configured(),
         "subscription_reminder_time": SUBSCRIPTION_REMINDER_TIME,
+        "domain_credentials_encryption_configured": credentials_key_configured(),
     }
 
 

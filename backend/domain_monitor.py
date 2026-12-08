@@ -95,6 +95,25 @@ def validate_email(value: str) -> str:
     return address
 
 
+def validate_email_list(value: str | list[str]) -> list[str]:
+    addresses = value if isinstance(value, list) else re.split(r"[;,]", value or "")
+    recipients = []
+    seen = set()
+    for address in addresses:
+        if not str(address).strip():
+            continue
+        recipient = validate_email(str(address))
+        normalized = recipient.casefold()
+        if normalized not in seen:
+            seen.add(normalized)
+            recipients.append(recipient)
+    if not recipients:
+        raise DomainMonitorError("Enter at least one valid client email address")
+    if len(recipients) > 20:
+        raise DomainMonitorError("A maximum of 20 recipient email addresses is allowed")
+    return recipients
+
+
 def _registrar_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
@@ -575,6 +594,7 @@ async def lookup_domain_resources(
     domain: str,
     *,
     registrar: str,
+    config: RegistrarApiConfig | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> dict:
     domain = normalize_domain(domain)
@@ -582,7 +602,7 @@ async def lookup_domain_resources(
         "resource_errors": {},
     }
     try:
-        provider = registrar_api_config(registrar=registrar)
+        provider = config or registrar_api_config(registrar=registrar)
     except DomainMonitorError as exc:
         result["resource_errors"]["configuration"] = str(exc)
         return result
@@ -723,13 +743,14 @@ def smtp_configured(environ: dict | None = None) -> bool:
     return smtp_config(environ) is not None
 
 
-def send_email(recipient: str, subject: str, body: str, *, config: SmtpConfig | None = None):
+def send_email(recipient: str | list[str], subject: str, body: str, *, config: SmtpConfig | None = None):
     config = config or smtp_config()
     if config is None:
         raise DomainMonitorError("SMTP is not configured on the dashboard server")
+    recipients = validate_email_list(recipient)
     message = EmailMessage()
     message["From"] = config.sender
-    message["To"] = validate_email(recipient)
+    message["To"] = ", ".join(recipients)
     message["Subject"] = subject
     message.set_content(body)
 

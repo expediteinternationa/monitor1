@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 import domain_monitor
 import live_server
+from credential_store import decrypt_credentials, encrypt_credentials
 from file_store import FileStore
 
 
@@ -410,6 +411,108 @@ def test_domain_store_persists_reminder_settings_and_check_results(tmp_path):
     assert store.domains()[0]["reminder_time"] == "17:45"
     assert store.delete_domain(domain["id"])
     assert store.domains() == []
+
+
+def test_email_lists_accept_multiple_recipients_and_reject_invalid_addresses():
+    assert domain_monitor.validate_email_list(
+        "first@example.com, second@example.com; FIRST@example.com"
+    ) == ["first@example.com", "second@example.com"]
+    with pytest.raises(domain_monitor.DomainMonitorError, match="valid client email"):
+        domain_monitor.validate_email_list("first@example.com, not-an-email")
+
+
+def test_domain_provider_credentials_are_encrypted_and_never_returned(monkeypatch, tmp_path):
+    from credential_store import new_fernet_key
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", new_fernet_key())
+    credentials = {"api_key": "customer-key", "api_secret": "customer-secret"}
+    encrypted = encrypt_credentials(credentials)
+    domain = {
+        "id": "a" * 32,
+        "domain": "example.com",
+        "registrar": "GoDaddy",
+        "provider": "godaddy",
+        "provider_credentials_encrypted": encrypted,
+    }
+
+    expiry, registrar = live_server._domain_provider_configs(domain)
+    public = live_server._domain_public_record(domain)
+
+    assert decrypt_credentials(encrypted) == credentials
+    assert expiry.url_template == "https://api.godaddy.com/v1/domains/{domain}"
+    assert registrar.dns.url_template.endswith("/domains/{domain}/records")
+    assert "customer-secret" not in encrypted
+    assert "provider_credentials_encrypted" not in public
+    assert public["credentials_configured"] is True
+
+
+def test_cloudflare_domain_profile_uses_domain_account_and_zone(monkeypatch, tmp_path):
+    from credential_store import new_fernet_key
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", new_fernet_key())
+    account_id = "a" * 32
+    zone_id = "b" * 32
+    encrypted = encrypt_credentials({
+        "account_id": account_id,
+        "zone_id": zone_id,
+        "api_token": "private-token",
+    })
+    domain = {
+        "domain": "example.com",
+        "registrar": "Cloudflare",
+        "provider": "cloudflare",
+        "provider_credentials_encrypted": encrypted,
+    }
+
+    expiry, registrar = live_server._domain_provider_configs(domain)
+
+    assert f"/accounts/{account_id}/registrar/registrations/{{domain}}" in expiry.url_template
+    assert registrar.dns.zone_id_by_domain == {"example.com": zone_id}
+
+
+def test_credential_encryption_key_is_created_and_reused_in_data_dir(monkeypatch, tmp_path):
+    from credential_store import credentials_key_configured
+
+    monkeypatch.delenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", raising=False)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    credentials = {"api_key": "customer-key", "api_secret": "customer-secret"}
+
+    assert credentials_key_configured()
+    key_path = tmp_path / "domain-credentials.key"
+    assert key_path.exists()
+    encrypted = encrypt_credentials(credentials)
+    assert decrypt_credentials(encrypted) == credentials
+
+    monkeypatch.delenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", raising=False)
+    assert decrypt_credentials(encrypted) == credentials
+
+
+def test_legacy_environment_key_is_migrated_to_persistent_storage(monkeypatch, tmp_path):
+    from credential_store import new_fernet_key
+
+    legacy_key = new_fernet_key()
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", legacy_key)
+    credentials = {"api_key": "customer-key", "api_secret": "customer-secret"}
+    encrypted = encrypt_credentials(credentials)
+
+    assert (tmp_path / "domain-credentials.key").read_text(encoding="ascii") == legacy_key
+    monkeypatch.delenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY")
+    assert decrypt_credentials(encrypted) == credentials
+
+
+def test_environment_key_must_match_existing_persistent_key(monkeypatch, tmp_path):
+    from credential_store import CredentialStoreError, new_fernet_key
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", raising=False)
+    encrypted = encrypt_credentials({"api_key": "customer-key"})
+    monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", new_fernet_key())
+
+    with pytest.raises(CredentialStoreError, match="does not match the key"):
+        decrypt_credentials(encrypted)
 
 
 def test_domain_store_preserves_subscription_notification_state_until_expiry_changes(tmp_path):

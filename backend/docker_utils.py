@@ -1,11 +1,20 @@
 import asyncio
+import base64
+import io
+import json
 import os
+import posixpath
 import re
 import socket
+import stat
+import tarfile
 import httpx
 
 
 HOST_PROC_ROOT = os.environ.get("HOST_PROC_ROOT", "/host/proc")
+MAX_CONTAINER_FILE_BYTES = 16 * 1024
+MAX_CONTAINER_ARCHIVE_BYTES = 5 * 1024 * 1024
+MAX_CONTAINER_DIRECTORY_ENTRIES = 100
 
 
 def is_monitor_container(container: dict) -> bool:
@@ -255,3 +264,164 @@ async def docker_logs(url: str, cid: str, tail: int) -> str:
                            params={"stdout": 1, "stderr": 1, "tail": tail, "timestamps": 1})
         r.raise_for_status()
         return demux_logs(r.content)
+
+
+def normalize_container_path(path: str) -> str:
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        raise ValueError("Container paths must be absolute")
+    if len(path) > 1024 or any(part == ".." for part in path.split("/")):
+        raise ValueError("Container path is invalid or too long")
+    return posixpath.normpath(path)
+
+
+def _archive_stat(response: httpx.Response) -> dict:
+    encoded = response.headers.get("x-docker-container-path-stat")
+    if not encoded:
+        raise RuntimeError("Docker did not return file metadata")
+    try:
+        return json.loads(base64.b64decode(encoded))
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Docker returned invalid file metadata") from exc
+
+
+async def _docker_archive(http: httpx.AsyncClient, cid: str, path: str):
+    content = bytearray()
+    async with http.stream("GET", f"/containers/{cid}/archive", params={"path": path}) as response:
+        response.raise_for_status()
+        async for chunk in response.aiter_bytes():
+            content.extend(chunk)
+            if len(content) > MAX_CONTAINER_ARCHIVE_BYTES:
+                raise ValueError("Container archive is too large; browse a narrower directory")
+        metadata = _archive_stat(response)
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(content), mode="r:*")
+    except tarfile.TarError as exc:
+        raise RuntimeError("Docker returned an invalid file archive") from exc
+    return archive, metadata
+
+
+def _archive_relative_name(name: str, requested_path: str) -> str:
+    candidate = name.removeprefix("./").lstrip("/")
+    prefix = requested_path.strip("/")
+    if prefix and candidate.startswith(prefix + "/"):
+        return candidate[len(prefix) + 1:]
+    if prefix and candidate == prefix:
+        return ""
+    return candidate
+
+
+async def docker_list_files(url: str, cid: str, path: str) -> list[dict]:
+    path = normalize_container_path(path)
+    async with httpx.AsyncClient(base_url=to_http(url), timeout=20) as http:
+        archive, metadata = await _docker_archive(http, cid, path)
+        if not stat.S_ISDIR(int(metadata.get("mode", 0))):
+            raise ValueError("The requested container path is not a directory")
+        entries = {}
+        for member in archive.getmembers():
+            relative = _archive_relative_name(member.name, path)
+            if not relative:
+                continue
+            name, separator, remainder = relative.partition("/")
+            if not name or name in {".", ".."}:
+                continue
+            if separator:
+                entries[name] = {"name": name, "type": "directory", "size": 0}
+                continue
+            kind = (
+                "directory" if member.isdir()
+                else "symlink" if member.issym() or member.islnk()
+                else "file" if member.isfile()
+                else "other"
+            )
+            entries[name] = {"name": name, "type": kind, "size": member.size}
+        ordered = sorted(
+            entries.values(),
+            key=lambda entry: (entry["type"] != "directory", entry["name"].lower()),
+        )
+        return {
+            "entries": ordered[:MAX_CONTAINER_DIRECTORY_ENTRIES],
+            "truncated": len(ordered) > MAX_CONTAINER_DIRECTORY_ENTRIES,
+        }
+
+
+async def docker_read_text_file(url: str, cid: str, path: str) -> str:
+    path = normalize_container_path(path)
+    async with httpx.AsyncClient(base_url=to_http(url), timeout=20) as http:
+        archive, metadata = await _docker_archive(http, cid, path)
+        if not stat.S_ISREG(int(metadata.get("mode", 0))):
+            raise ValueError("Only regular files can be previewed")
+        if int(metadata.get("size", 0)) > MAX_CONTAINER_FILE_BYTES:
+            raise ValueError(f"Text file previews are limited to {MAX_CONTAINER_FILE_BYTES} bytes")
+        member = next(
+            (
+                item for item in archive.getmembers()
+                if _archive_relative_name(item.name, path)
+                or item.name.removeprefix("./").lstrip("/") == path.strip("/")
+            ),
+            None,
+        )
+        if member is None or not member.isfile() or member.size > MAX_CONTAINER_FILE_BYTES:
+            raise ValueError("The requested file is unavailable or too large to preview")
+        source = archive.extractfile(member)
+        if source is None:
+            raise ValueError("Docker could not read the requested file")
+        content = source.read(MAX_CONTAINER_FILE_BYTES + 1)
+        if len(content) > MAX_CONTAINER_FILE_BYTES:
+            raise ValueError(f"Text file previews are limited to {MAX_CONTAINER_FILE_BYTES} bytes")
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Only UTF-8 text files can be previewed") from exc
+        if "\0" in text:
+            raise ValueError("Binary files cannot be previewed")
+        return text
+
+
+async def docker_write_text_file(url: str, cid: str, path: str, content: str) -> None:
+    path = normalize_container_path(path)
+    encoded = content.encode("utf-8")
+    if len(encoded) > MAX_CONTAINER_FILE_BYTES or "\0" in content:
+        raise ValueError(f"Text file writes are limited to {MAX_CONTAINER_FILE_BYTES} UTF-8 bytes")
+    async with httpx.AsyncClient(base_url=to_http(url), timeout=20) as http:
+        archive, metadata = await _docker_archive(http, cid, path)
+        if not stat.S_ISREG(int(metadata.get("mode", 0))):
+            raise ValueError("Only existing regular files can be edited")
+        member = next(
+            (
+                item for item in archive.getmembers()
+                if _archive_relative_name(item.name, path)
+                or item.name.removeprefix("./").lstrip("/") == path.strip("/")
+            ),
+            None,
+        )
+        if member is None or not member.isfile() or member.size > MAX_CONTAINER_FILE_BYTES:
+            raise ValueError("Only existing text files up to 16 KB can be edited")
+        try:
+            existing = (archive.extractfile(member) or io.BytesIO()).read()
+            existing_text = existing.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Only UTF-8 text files can be edited") from exc
+        if "\0" in existing_text:
+            raise ValueError("Binary files cannot be edited")
+        if member.name.endswith("/"):
+            raise ValueError("Only existing regular files can be edited")
+        parent = posixpath.dirname(path) or "/"
+        target = posixpath.basename(path)
+        replacement = tarfile.TarInfo(name=target)
+        replacement.size = len(encoded)
+        replacement.mode = member.mode
+        replacement.mtime = member.mtime
+        replacement.uid = member.uid
+        replacement.gid = member.gid
+        replacement.uname = member.uname
+        replacement.gname = member.gname
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as output:
+            output.addfile(replacement, io.BytesIO(encoded))
+        response = await http.put(
+            f"/containers/{cid}/archive",
+            params={"path": parent},
+            content=payload.getvalue(),
+            headers={"Content-Type": "application/x-tar"},
+        )
+        response.raise_for_status()

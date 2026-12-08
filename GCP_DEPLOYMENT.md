@@ -133,62 +133,49 @@ errors even after the Basic Auth prompt is removed.
 
 ## Domain renewal reminders
 
-The Setup page can monitor registered website and email domains. Add the
-registered apex domain, registrar name, client's email address, and reminder
-lead time (15 days by default). Expiry lookups run daily; each expiry date
-generates at most one reminder email per configured recipient.
+Add and manage domains from the **Domain renewals** dashboard tab, beside
+Website billing. Choose GoDaddy or Cloudflare for each domain and enter the
+credentials for the account that owns that domain. GoDaddy requires that
+account's API key and secret. Cloudflare requires its account ID, the domain's
+zone ID, and an API token with registrar read access plus zone/DNS read access.
+The Cloudflare account must expose the Registrar API endpoint used for expiry
+lookups; zone and DNS data use the supplied zone ID.
 
-Registrar APIs are configured per provider in `DOMAIN_EXPIRY_PROVIDERS_JSON`.
-When adding a domain in Setup, enter the matching provider name in the Registrar
-field (case and punctuation are ignored). Provider profiles support HTTPS GET
-endpoints with configurable authentication headers and dotted JSON field paths.
-Domain expiry can come from a direct response or a list endpoint with
-`items_path`, `match_path`, and optional `filter_path`/`filter_value`.
-Optional `dns` and `nameservers` endpoints map DNS records and nameserver lists.
-An optional `subscriptions` endpoint maps linked product renewals; matching
-labels may be the domain itself or an email address at that domain. Subscription
-reminders go to the client email saved on the domain entry, independently of the
-global Alerts switch. Once a linked subscription enters that domain's reminder
-window, a reminder is sent once per day through its expiry date. Set each
-domain's mail time in Setup using 24-hour `HH:MM` format (Asia/Kolkata).
-`SUBSCRIPTION_REMINDER_TIME` in the VM's private `.env` supplies the default
-for new domains and defaults to `11:00`; restart the app after changing it.
-SMTP must still be configured and reachable.
+The registrar credentials are encrypted before being saved with the domain.
+Enter registrar keys and secrets in the domain form; secret fields are masked,
+and the domain name is sent with the form automatically. Saved credentials are
+never returned by the domain API.
 
-The GoDaddy API response shown for the account can be configured like this:
+The app automatically generates its master encryption key on the server and
+saves it as `domain-credentials.key` in `DATA_DIR` (the Compose deployment
+mounts this as `/data`). You do not need to enter that master key in the
+dashboard or configure it in `.env`. Keep the data directory persistent and
+include it in backups: losing the key file means saved registrar credentials
+cannot be decrypted and must be re-entered. The key is stored with the
+application data, so protect access to that directory. Use HTTPS and keep
+dashboard Basic Auth enabled to protect the credential-entry API.
 
-```dotenv
-DOMAIN_EXPIRY_PROVIDERS_JSON='{"GoDaddy":{"auth_header":"Authorization","auth_value":"sso-key YOUR_GODADDY_KEY:YOUR_GODADDY_SECRET","expiry":{"url_template":"https://api.godaddy.com/v1/subscriptions","items_path":"subscriptions","match_path":"label","match_mode":"exact","filter_path":"product.namespace","filter_value":"domain","date_path":"expiresAt","status_path":"status","ignored_statuses":["FREEMIUM"]},"subscriptions":{"url_template":"https://api.godaddy.com/v1/subscriptions","items_path":"subscriptions","match_path":"label","match_mode":"domain_or_email","date_path":"expiresAt","id_path":"subscriptionId","name_path":"product.label","status_path":"status","ignored_statuses":["FREEMIUM"]},"dns":{"url_template":"https://api.godaddy.com/v1/domains/{domain}/records","fields":{"type":"type","name":"name","value":"data","ttl":"ttl"}},"nameservers":{"url_template":"https://api.godaddy.com/v1/domains/{domain}","path":"nameServers"}}}'
-```
+For deployments that already use `DOMAIN_CREDENTIALS_ENCRYPTION_KEY`, the app
+copies that existing key into the persistent data directory on first use, so
+previously saved credentials remain readable. Leave the environment value
+unchanged until the key file has been created; after that, remove the optional
+environment override or keep it exactly equal to the saved key. A mismatched
+override is reported as an error rather than silently making existing
+credentials unreadable.
 
-The profile above reads the domain registration's subscription row, excludes
-GoDaddy's `FREEMIUM` products, lists DNS and nameservers, and finds linked paid
-subscriptions whose labels are either the domain or a mailbox at that domain.
-Other providers can use different HTTPS GET URLs, authentication headers, JSON
-paths, and list filters in their own profile. APIs requiring OAuth token
-refresh, request signing, POST bodies, pagination, or non-JSON responses need
-a provider adapter; they cannot be expressed as a simple environment profile.
+Set each domain's client email recipients (comma- or semicolon-separated),
+reminder lead time, and mail time in the Domain renewals tab. Expiry lookups run
+daily; each expiry date generates at most one domain reminder. Linked
+subscription reminders are sent daily within the configured alert window when
+the registrar API provides subscription data. `SUBSCRIPTION_REMINDER_TIME` in
+the server `.env` supplies the default time (`11:00`, Asia/Kolkata). SMTP must
+be configured and reachable.
 
-For domains registered with Cloudflare, the current Registrar API read endpoint
-and Cloudflare DNS/zone endpoints can be configured with a token. Grant the
-token Registrar read access for the account plus Zone read and DNS read access
-for the relevant zones. Map every monitored Cloudflare domain to its zone ID:
-
-```dotenv
-DOMAIN_EXPIRY_PROVIDERS_JSON='{"Cloudflare":{"auth_header":"Authorization","auth_value":"Bearer YOUR_CLOUDFLARE_API_TOKEN","zone_id_by_domain":{"example.com":"YOUR_CLOUDFLARE_ZONE_ID"},"expiry":{"url_template":"https://api.cloudflare.com/client/v4/accounts/YOUR_CLOUDFLARE_ACCOUNT_ID/registrar/registrations/{domain}","date_path":"result.expires_at"},"dns":{"url_template":"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records","items_path":"result","fields":{"type":"type","name":"name","value":"content","ttl":"ttl"}},"nameservers":{"url_template":"https://api.cloudflare.com/client/v4/zones/{zone_id}","path":"result.name_servers"}}}'
-```
-
-Replace the example domain, zone ID, account ID, and token. Add additional
-domain-to-zone pairs to `zone_id_by_domain`. If using both GoDaddy and
-Cloudflare, combine both provider objects inside the same JSON object; do not
-set the environment variable twice. This Cloudflare registrar profile is for
-domains registered with Cloudflare. The existing domain form selects one
-registrar profile for expiry and its associated resources.
-
-Keep all API keys and tokens only in the VM's private `.env`; do not commit
-them. Legacy `DOMAIN_EXPIRY_API_*` variables remain supported as a single shared
-provider configuration for existing deployments. For environment-only changes,
-run `docker compose up -d`; rebuild after deploying code changes.
+Existing deployments may continue using `DOMAIN_EXPIRY_PROVIDERS_JSON` or the
+legacy `DOMAIN_EXPIRY_API_*` variables for custom/server-shared registrar
+profiles. Those shared profiles are optional and are not needed for per-domain
+GoDaddy or Cloudflare credentials. Run `docker compose up -d --build` after
+deploying code changes.
 
 ## Website billing
 
