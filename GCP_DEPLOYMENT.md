@@ -1,58 +1,62 @@
 # GCP dashboard deployment
 
-This deployment exposes the dashboard on the VM's HTTP/HTTPS ports, protects the
-site and API with HTTP Basic Authentication, and redirects HTTP to HTTPS. The
-default certificate is self-signed because no dashboard domain was provided.
-The certificate is stored in the Compose `dashboard-tls` volume and survives
-container rebuilds.
+This deployment uses Caddy to terminate HTTPS for `monitor.expediteintl.in`
+with an automatically issued and renewed certificate. Caddy proxies requests
+to the dashboard over the private Compose network. Nginx continues to serve the
+dashboard and enforce HTTP Basic Authentication.
 
 ## Prepare the VM
 
 1. Install Docker Engine and the Docker Compose plugin on the non-production VM.
 2. Copy the repository to the VM.
-3. Copy `.env.example` to `.env` and set a unique random alphanumeric password
+3. In GoDaddy DNS, point the `monitor` A record for `expediteintl.in` to the
+   VM's external static IPv4 address. Remove any stale AAAA record unless the VM
+   is configured for IPv6. Wait for DNS to resolve to the VM before starting
+   Caddy.
+4. Copy `.env.example` to `.env` and set a unique random alphanumeric password
    of at least 24 characters to avoid `.env` quoting issues. Keep `.env` private;
    it is excluded from Git and the Docker build context.
-4. Keep `DASHBOARD_TLS_NAME` set to the VM's external IP (`146.148.93.33`) and
-   `DASHBOARD_TLS_ALT_NAME` set to its internal IP (`10.128.0.2`) unless either
-   IP changes or a DNS name is configured.
-5. Enable the Compute Engine API in the GCP project. Attach a service account to
+5. Ensure nothing else on the VM is using public ports 80 or 443. Compose Caddy
+   binds those ports and handles certificates; Nginx is only reachable inside
+   the Compose network.
+6. Enable the Compute Engine API in the GCP project. Attach a service account to
    the non-production VM with the `compute.instances.list` and
    `compute.firewalls.list` permissions and the `cloud-platform` OAuth scope.
    The inventory reader uses the VM metadata service account; do not create or
    upload a service-account key. Leave
    `GCP_PROJECT_ID` empty to discover the project from VM metadata, or set it
    explicitly in `.env`.
-6. Start the dashboard:
+7. Start the dashboard:
 
    ```sh
    docker compose up -d --build
    docker compose ps
    ```
 
-## Restrict GCP ingress
+## Configure GCP ingress
 
 Create or update a VPC firewall rule for the non-production VM with:
 
 - Direction: ingress
 - Protocol/ports: TCP 80 and TCP 443
-- Source range: `122.168.90.15/32` (the laptop public IP supplied for this setup)
+- Source range: `0.0.0.0/0` so public users and Caddy's certificate authority
+  validation can reach the site
 - Target: only the non-production VM, using its network tag or service account
 
-Do not use `0.0.0.0/0` as the source range. If the laptop's public IP changes,
-update the firewall source range. Docker binds to all VM interfaces, so the GCP
-firewall rule is the network access control.
+The dashboard and protected APIs still require Basic Authentication. The
+tracking collection routes and token-authenticated agent routes remain public
+by design. Restrict SSH separately to trusted administrator IP addresses.
 
 ## Open the dashboard
 
-From the laptop, browse to `https://146.148.93.33` and sign in with
-`DASHBOARD_USER` and `DASHBOARD_PASSWORD` from the VM's `.env` file. The browser
-will warn that the certificate is self-signed; this is expected until a trusted
-certificate is configured for a DNS name. Inside the VPC, the dashboard is also
-reachable at `https://10.128.0.2`.
+Browse to `https://monitor.expediteintl.in` and sign in with `DASHBOARD_USER`
+and `DASHBOARD_PASSWORD` from the VM's `.env` file. Caddy obtains and renews the
+trusted certificate automatically. Check `docker compose logs caddy` if
+certificate issuance fails; verify DNS points to this VM and both ports 80 and
+443 are reachable.
 
-If the VM external IP changes, update `DASHBOARD_TLS_NAME` in `.env`, rebuild the
-container, and update the browser URL and firewall rule as needed.
+If the VM external IP changes, update the GoDaddy A record. Keep the Compose
+`caddy-data` volume so certificates persist across container rebuilds.
 
 The GCP inventory refreshes every 60 seconds, so newly created or deleted VMs
 are reflected automatically. GCP reports instance state, machine type, zone,
@@ -70,22 +74,14 @@ require an additional confirmation in the UI.
 
 The agent needs access to `/var/run/docker.sock`; Docker socket access is
 effectively root-equivalent on that VM. Keep the agent script and token
-root-readable only, restrict dashboard ingress, and revoke an agent in Setup
-if its token is exposed. Container logs can contain application secrets, so
-only grant dashboard access to trusted operators. The agent does not need
-inbound SSH, and it does not install or modify your website containers.
+root-readable only, retain dashboard Basic Authentication, and revoke an agent
+in Setup if its token is exposed. Container logs can contain application
+secrets, so only grant dashboard access to trusted operators. The agent does not
+need inbound SSH, and it does not install or modify your website containers.
 
-For the current self-signed dashboard certificate, copy
-`/etc/nginx/ssl/dashboard.crt` from the dashboard container to each agent VM
-through a trusted channel, then set the CA certificate path in Setup. Do not
-disable TLS verification. A trusted certificate on a DNS hostname is the
-simpler option if one is available.
-
-Allow the production VM to reach the dashboard on HTTPS using its internal
-network path. Add a firewall rule scoped to the production VM's service account
-or network tag and TCP 443 on the dashboard VM; do not broaden ingress to the
-whole internet. The dashboard host's certificate must include the hostname or
-IP used by agents.
+Configure agents to use `https://monitor.expediteintl.in`; Caddy's publicly
+trusted certificate requires no custom CA file. Ensure the production VM can
+reach this hostname on TCP 443.
 
 Register and install an agent separately on every existing VM. GCP inventory
 will automatically show future VMs, but telemetry and Docker controls appear
@@ -126,10 +122,8 @@ remain protected by Basic Auth. After deploying this Nginx change, rebuild with
 `docker compose up -d --build`. Do not disable authentication for all of
 `/api/` or the whole dashboard.
 
-For visitors' browsers to load the script reliably, use a public hostname with
-a trusted TLS certificate rather than the VM's raw IP and self-signed
-certificate. The current self-signed certificate can cause browser security
-errors even after the Basic Auth prompt is removed.
+For visitors' browsers to load the script reliably, use the public hostname
+with Caddy's trusted TLS certificate rather than a raw IP address.
 
 ## Domain renewal reminders
 

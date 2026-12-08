@@ -1,0 +1,8 @@
+http://monitor.expediteintl.in {
+	redir https://monitor.expediteintl.in{uri} permanent
+}
+
+https://monitor.expediteintl.in {
+	encode gzip
+	reverse_proxy frontend:80
+}

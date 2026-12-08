@@ -16,7 +16,7 @@ RUN yarn build
 
 FROM python:3.12-alpine AS runtime
 
-RUN apk add --no-cache apache2-utils nginx openssl supervisor
+RUN apk add --no-cache apache2-utils nginx supervisor
 
 WORKDIR /app
 
@@ -30,7 +30,7 @@ COPY supervisord.conf /etc/supervisor/conf.d/monitor1.conf
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 
-EXPOSE 80 443
+EXPOSE 80
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health', timeout=3).read()"
