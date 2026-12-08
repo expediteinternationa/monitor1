@@ -39,14 +39,13 @@ export function WebsiteBillingPanel() {
   const [reminderTime, setReminderTime] = useState("11:00");
   const [reminderRecipients, setReminderRecipients] = useState("");
   const [smtpConfigured, setSmtpConfigured] = useState(false);
-  const [backfillId, setBackfillId] = useState("");
   const [previousAmount, setPreviousAmount] = useState("");
-  const [scheduleEditId, setScheduleEditId] = useState("");
+  const [openEntryForm, setOpenEntryForm] = useState("");
   const [scheduleDraft, setScheduleDraft] = useState(null);
-  const [emailAction, setEmailAction] = useState("");
   const [emailRecipients, setEmailRecipients] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [entryNotice, setEntryNotice] = useState(null);
   const [busy, setBusy] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -105,7 +104,7 @@ export function WebsiteBillingPanel() {
       await api.post(`/billing/${encodeURIComponent(entryId)}/previous-amount`, {
         amount: Number(previousAmount),
       });
-      setBackfillId("");
+      setOpenEntryForm("");
       setPreviousAmount("");
       setMessage("Previous amount was added to the estimated payable.");
       await refresh();
@@ -118,11 +117,12 @@ export function WebsiteBillingPanel() {
 
   async function stopEntry(entry, recipients) {
     setBusy(true); setError(""); setMessage("");
+    setEntryNotice(null);
     try {
       await api.post(`/billing/${encodeURIComponent(entry.id)}/stop`, { recipients });
-      setEmailAction("");
+      setOpenEntryForm("");
       setEmailRecipients("");
-      setMessage(`Billing stopped and statement emailed for ${entry.website_name}.`);
+      setEntryNotice({ entryId: entry.id, text: `Billing stopped and statement emailed for ${entry.website_name}.` });
       await refresh();
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Unable to stop website billing.");
@@ -136,11 +136,12 @@ export function WebsiteBillingPanel() {
 
   async function sendEntryEmail(entry, recipients) {
     setBusy(true); setError(""); setMessage("");
+    setEntryNotice(null);
     try {
       await api.post(`/billing/${encodeURIComponent(entry.id)}/email`, { recipients });
-      setEmailAction("");
+      setOpenEntryForm("");
       setEmailRecipients("");
-      setMessage(`Billing statement sent for ${entry.website_name}.`);
+      setEntryNotice({ entryId: entry.id, text: `Billing statement sent for ${entry.website_name}.` });
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Unable to send the billing email.");
     } finally {
@@ -154,7 +155,7 @@ export function WebsiteBillingPanel() {
     setBusy(true); setError(""); setMessage("");
     try {
       await api.put(`/billing/${encodeURIComponent(entryId)}/schedule`, scheduleDraft);
-      setScheduleEditId("");
+      setOpenEntryForm("");
       setScheduleDraft(null);
       setMessage("Billing email schedule updated.");
       await refresh();
@@ -190,39 +191,39 @@ export function WebsiteBillingPanel() {
       </div>
       <form onSubmit={createEntry} className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
         <label className="text-xs text-slate-400">Monitored website
-          <select required value={siteId} onChange={(event) => setSiteId(event.target.value)} disabled={!sites.length} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200">
+          <select required value={siteId} onChange={(event) => setSiteId(event.target.value)} disabled={!sites.length} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700">
             {!sites.length && <option value="">Add a website in Setup first</option>}
             {sites.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}
           </select>
         </label>
         <label className="text-xs text-slate-400">Billing starts
-          <input required type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200" />
+          <input required type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700" />
         </label>
         <label className="text-xs text-slate-400">Billing ends (optional)
-          <input type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200" />
+          <input type="datetime-local" value={endsAt} onChange={(event) => setEndsAt(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700" />
         </label>
         <label className="text-xs text-slate-400">Hourly rate
-          <input required type="number" min="0.01" step="0.01" value={hourlyRate} onChange={(event) => setHourlyRate(event.target.value)} placeholder="e.g. 500" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200" />
+          <input required type="number" min="0.01" step="0.01" value={hourlyRate} onChange={(event) => setHourlyRate(event.target.value)} placeholder="e.g. 500" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700" />
         </label>
         <div className="flex items-end gap-2">
           <label className="min-w-0 flex-1 text-xs text-slate-400">Currency
-            <select value={currency} onChange={(event) => setCurrency(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200">
+            <select value={currency} onChange={(event) => setCurrency(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700">
               {currencies.map((code) => <option key={code} value={code}>{code}</option>)}
             </select>
           </label>
           <button type="submit" disabled={busy || !sites.length} className="flex shrink-0 items-center gap-2 rounded-lg bg-cyan-400 px-3 py-2.5 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-50"><Plus size={14} />Add</button>
         </div>
         <label className="text-xs text-slate-400">Scheduled email
-          <select value={reminderFrequency} onChange={(event) => setReminderFrequency(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200">
+          <select value={reminderFrequency} onChange={(event) => setReminderFrequency(event.target.value)} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700">
             <option value="">Not set</option>
             {reminderFrequencies.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
         <label className="text-xs text-slate-400">Email time (IST)
-          <input type="time" value={reminderTime} onChange={(event) => setReminderTime(event.target.value)} disabled={!reminderFrequency} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 disabled:opacity-50" />
+          <input type="time" value={reminderTime} onChange={(event) => setReminderTime(event.target.value)} disabled={!reminderFrequency} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700 disabled:bg-stone-100 disabled:text-stone-400" />
         </label>
         <label className="text-xs text-slate-400 sm:col-span-2">Recipient email addresses
-          <input value={reminderRecipients} onChange={(event) => setReminderRecipients(event.target.value)} disabled={!reminderFrequency} required={Boolean(reminderFrequency)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#0d1015] px-3 py-2.5 text-sm text-slate-200 disabled:opacity-50" />
+          <input value={reminderRecipients} onChange={(event) => setReminderRecipients(event.target.value)} disabled={!reminderFrequency} required={Boolean(reminderFrequency)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2.5 text-sm text-stone-700 disabled:bg-stone-100 disabled:text-stone-400" />
         </label>
       </form>
       <p className="mt-3 text-xs leading-5 text-slate-500">Monitoring checks run about once per minute. Scheduled emails repeat from the billing start date at the selected IST time. Time before the first check or while the monitoring host was unavailable is not inferred. Previous amounts are added directly to the estimated payable.</p>
@@ -240,12 +241,13 @@ export function WebsiteBillingPanel() {
               <h3 className="font-display text-lg font-semibold text-slate-100">{entry.website_name}</h3>
               <span className={`rounded-full border px-2 py-0.5 text-[10px] ${entry.active ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300" : "border-slate-500/25 bg-slate-500/10 text-slate-400"}`}>{entry.active ? "Billing active" : "Billing ended"}</span>
             </div>
+            {entryNotice?.entryId === entry.id && <p role="status" className="mt-1 text-xs text-emerald-300">{entryNotice.text}</p>}
             <a href={entry.website_url} target="_blank" rel="noreferrer" className="mt-1 block truncate text-xs text-cyan-300 hover:underline">{entry.website_url}</a>
             <p className="mt-2 text-xs text-slate-500">{displayDate(entry.starts_at)} — {displayDate(entry.ends_at)}</p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => setBackfillId(backfillId === entry.id ? "" : entry.id)} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><RotateCcw size={13} />Add previous amount</button>
-            {entry.active && <button type="button" onClick={() => { setEmailAction(emailAction === `stop:${entry.id}` ? "" : `stop:${entry.id}`); setEmailRecipients(""); }} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-amber-500/40 hover:text-amber-300 disabled:opacity-50"><Square size={12} />Stop</button>}
+            <button type="button" onClick={() => setOpenEntryForm(openEntryForm === `backfill:${entry.id}` ? "" : `backfill:${entry.id}`)} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><RotateCcw size={13} />Add previous amount</button>
+            {entry.active && <button type="button" onClick={() => { const key = `stop:${entry.id}`; setOpenEntryForm(openEntryForm === key ? "" : key); setEmailRecipients(""); }} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-amber-500/40 hover:text-amber-300 disabled:opacity-50"><Square size={12} />Stop</button>}
             <button type="button" onClick={() => deleteEntry(entry)} disabled={busy} aria-label={`Delete ${entry.website_name} billing`} className="rounded-lg border border-[#303747] p-2 text-slate-500 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"><Trash2 size={14} /></button>
           </div>
         </div>
@@ -259,13 +261,14 @@ export function WebsiteBillingPanel() {
           </div>
           <div className="flex gap-2">
             {entry.active && <button type="button" onClick={() => {
+              const key = `schedule:${entry.id}`;
               const nextDraft = entry.email_schedule
                 ? { frequency: entry.email_schedule.frequency, reminder_time: entry.email_schedule.time, recipients: entry.email_schedule.recipients }
                 : { frequency: null, reminder_time: "11:00", recipients: "" };
               setScheduleDraft(nextDraft);
-              setScheduleEditId(scheduleEditId === entry.id ? "" : entry.id);
+              setOpenEntryForm(openEntryForm === key ? "" : key);
             }} disabled={busy} className="rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50">{entry.email_schedule?.frequency ? "Edit schedule" : "Set schedule"}</button>}
-            <button type="button" onClick={() => { setEmailAction(emailAction === `send:${entry.id}` ? "" : `send:${entry.id}`); setEmailRecipients(""); }} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><Send size={13} />Send email now</button>
+            <button type="button" onClick={() => { const key = `send:${entry.id}`; setOpenEntryForm(openEntryForm === key ? "" : key); setEmailRecipients(""); }} disabled={busy} className="flex items-center gap-1.5 rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"><Send size={13} />Send email now</button>
           </div>
         </div>
         <div className="mt-4 grid gap-3 sm:grid-cols-5">
@@ -275,36 +278,36 @@ export function WebsiteBillingPanel() {
           <div className="rounded-lg border border-[#232834] bg-[#0d1015] p-3"><p className="text-[10px] uppercase tracking-wide text-slate-500">Previous amount</p><p className="mt-1 font-mono text-lg text-slate-200">{displayCurrency(entry.previous_amount || 0, entry.currency)}</p></div>
           <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3"><p className="text-[10px] uppercase tracking-wide text-slate-500">Estimated payable</p><p className="mt-1 font-mono text-lg text-cyan-200">{displayCurrency(entry.amount, entry.currency)}</p></div>
         </div>
-        {backfillId === entry.id && <form onSubmit={(event) => addPreviousAmount(event, entry.id)} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3">
+        {openEntryForm === `backfill:${entry.id}` && <form onSubmit={(event) => addPreviousAmount(event, entry.id)} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3">
           <label className="text-xs text-slate-400">Previous amount ({entry.currency})
-            <input required type="number" min="0.01" step="0.01" value={previousAmount} onChange={(event) => setPreviousAmount(event.target.value)} className="mt-1 block w-40 rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200" />
+            <input required type="number" min="0.01" step="0.01" value={previousAmount} onChange={(event) => setPreviousAmount(event.target.value)} className="mt-1 block w-40 rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700" />
           </label>
           <button type="submit" disabled={busy} className="rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-50">Add amount</button>
         </form>}
-        {scheduleEditId === entry.id && scheduleDraft && <form onSubmit={(event) => saveSchedule(event, entry.id)} className="mt-4 grid gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3 sm:grid-cols-3">
+        {openEntryForm === `schedule:${entry.id}` && scheduleDraft && <form onSubmit={(event) => saveSchedule(event, entry.id)} className="mt-4 grid gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3 sm:grid-cols-3">
           <label className="text-xs text-slate-400">Scheduled email
-            <select value={scheduleDraft.frequency || ""} onChange={(event) => setScheduleDraft({ ...scheduleDraft, frequency: event.target.value || null })} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200">
+            <select value={scheduleDraft.frequency || ""} onChange={(event) => setScheduleDraft({ ...scheduleDraft, frequency: event.target.value || null })} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700">
               <option value="">Not set</option>
               {reminderFrequencies.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>
           <label className="text-xs text-slate-400">Email time (IST)
-            <input type="time" required value={scheduleDraft.reminder_time} onChange={(event) => setScheduleDraft({ ...scheduleDraft, reminder_time: event.target.value })} disabled={!scheduleDraft.frequency} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200 disabled:opacity-50" />
+            <input type="time" required value={scheduleDraft.reminder_time} onChange={(event) => setScheduleDraft({ ...scheduleDraft, reminder_time: event.target.value })} disabled={!scheduleDraft.frequency} className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700 disabled:bg-stone-100 disabled:text-stone-400" />
           </label>
           <label className="text-xs text-slate-400">Recipient email addresses
-            <input value={scheduleDraft.recipients} onChange={(event) => setScheduleDraft({ ...scheduleDraft, recipients: event.target.value })} disabled={!scheduleDraft.frequency} required={Boolean(scheduleDraft.frequency)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200 disabled:opacity-50" />
+            <input value={scheduleDraft.recipients} onChange={(event) => setScheduleDraft({ ...scheduleDraft, recipients: event.target.value })} disabled={!scheduleDraft.frequency} required={Boolean(scheduleDraft.frequency)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1.5 w-full rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700 disabled:bg-stone-100 disabled:text-stone-400" />
           </label>
-          <div className="flex gap-2 sm:col-span-3"><button type="submit" disabled={busy} className="rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50">Save schedule</button><button type="button" onClick={() => { setScheduleEditId(""); setScheduleDraft(null); }} className="rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300">Cancel</button></div>
+          <div className="flex gap-2 sm:col-span-3"><button type="submit" disabled={busy} className="rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50">Save schedule</button><button type="button" onClick={() => { setOpenEntryForm(""); setScheduleDraft(null); }} className="rounded-lg border border-[#303747] px-3 py-2 text-xs text-slate-300">Cancel</button></div>
         </form>}
-        {emailAction === `send:${entry.id}` && <form onSubmit={(event) => { event.preventDefault(); sendEntryEmail(entry, emailRecipients); }} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3">
+        {openEntryForm === `send:${entry.id}` && <form onSubmit={(event) => { event.preventDefault(); sendEntryEmail(entry, emailRecipients); }} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-[#232834] bg-[#0d1015] p-3">
           <label className="min-w-[220px] flex-1 text-xs text-slate-400">Send statement to
-            <input required value={emailRecipients} onChange={(event) => setEmailRecipients(event.target.value)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1 block w-full rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200" />
+            <input required value={emailRecipients} onChange={(event) => setEmailRecipients(event.target.value)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1 block w-full rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700" />
           </label>
           <button type="submit" disabled={busy} className="flex items-center gap-1.5 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50"><Send size={13} />Send statement</button>
         </form>}
-        {emailAction === `stop:${entry.id}` && <form onSubmit={(event) => { event.preventDefault(); stopEntry(entry, emailRecipients); }} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-amber-500/20 bg-[#0d1015] p-3">
+        {openEntryForm === `stop:${entry.id}` && <form onSubmit={(event) => { event.preventDefault(); stopEntry(entry, emailRecipients); }} className="mt-4 flex flex-wrap items-end gap-3 rounded-lg border border-amber-500/20 bg-[#0d1015] p-3">
           <label className="min-w-[220px] flex-1 text-xs text-slate-400">Stop billing and email statement to
-            <input required value={emailRecipients} onChange={(event) => setEmailRecipients(event.target.value)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1 block w-full rounded-lg border border-[#303747] bg-[#090b0e] px-3 py-2 text-sm text-slate-200" />
+            <input required value={emailRecipients} onChange={(event) => setEmailRecipients(event.target.value)} maxLength={2000} placeholder="client@example.com; finance@example.com" className="mt-1 block w-full rounded-lg border border-[#303747] bg-white px-3 py-2 text-sm text-stone-700" />
           </label>
           <button type="submit" disabled={busy} className="rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50">Stop &amp; email</button>
         </form>}

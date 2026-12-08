@@ -962,38 +962,7 @@ def _domain_provider_configs(domain: dict):
         api_secret = credentials.get("api_secret", "").strip()
         if not api_key or not api_secret:
             raise DomainMonitorError("GoDaddy API key and secret are required")
-        profile = {
-            "auth_header": "Authorization",
-            "auth_value": f"sso-key {api_key}:{api_secret}",
-            "expiry": {
-                "url_template": "https://api.godaddy.com/v1/domains/{domain}",
-                "date_path": "expires",
-            },
-            "dns": {
-                "url_template": "https://api.godaddy.com/v1/domains/{domain}/records",
-                "fields": {
-                    "type": "type",
-                    "name": "name",
-                    "value": "data",
-                    "ttl": "ttl",
-                },
-            },
-            "nameservers": {
-                "url_template": "https://api.godaddy.com/v1/domains/{domain}",
-                "path": "nameServers",
-            },
-            "subscriptions": {
-                "url_template": "https://api.godaddy.com/v1/subscriptions",
-                "items_path": "subscriptions",
-                "match_path": "label",
-                "match_mode": "domain_or_email",
-                "date_path": "expiresAt",
-                "id_path": "subscriptionId",
-                "name_path": "product.label",
-                "status_path": "status",
-                "ignored_statuses": ["FREEMIUM"],
-            },
-        }
+        auth_value = f"sso-key {api_key}:{api_secret}"
     elif provider == "cloudflare":
         account_id = credentials.get("account_id", "").strip()
         zone_id = credentials.get("zone_id", "").strip()
@@ -1002,39 +971,64 @@ def _domain_provider_configs(domain: dict):
             raise DomainMonitorError(
                 "Cloudflare account ID, zone ID, and API token are required"
             )
-        profile = {
-            "auth_header": "Authorization",
-            "auth_value": f"Bearer {api_token}",
-            "zone_id_by_domain": {domain["domain"]: zone_id},
-            "expiry": {
-                "url_template": (
-                    "https://api.cloudflare.com/client/v4/accounts/"
-                    f"{account_id}/registrar/registrations/{{domain}}"
-                ),
-                "date_path": "result.expires_at",
-            },
-            "dns": {
-                "url_template": (
-                    "https://api.cloudflare.com/client/v4/zones/"
-                    "{zone_id}/dns_records"
-                ),
-                "items_path": "result",
-                "fields": {
-                    "type": "type",
-                    "name": "name",
-                    "value": "content",
-                    "ttl": "ttl",
-                },
-            },
-            "nameservers": {
-                "url_template": (
-                    "https://api.cloudflare.com/client/v4/zones/{zone_id}"
-                ),
-                "path": "result.name_servers",
-            },
-        }
+        auth_value = f"Bearer {api_token}"
     else:
         raise DomainMonitorError("Unsupported registrar credential type")
+
+    raw_profiles = os.environ.get("DOMAIN_EXPIRY_PROVIDERS_JSON", "").strip()
+    if not raw_profiles:
+        raise DomainMonitorError(
+            f"Configure {domain['registrar']} API endpoints in DOMAIN_EXPIRY_PROVIDERS_JSON"
+        )
+    try:
+        profiles = json.loads(raw_profiles)
+    except json.JSONDecodeError as exc:
+        raise DomainMonitorError(
+            "DOMAIN_EXPIRY_PROVIDERS_JSON must contain valid JSON"
+        ) from exc
+    if not isinstance(profiles, dict):
+        raise DomainMonitorError("DOMAIN_EXPIRY_PROVIDERS_JSON must contain a provider object")
+    provider_key = re.sub(r"[^a-z0-9]", "", domain["registrar"].lower())
+    profile = next(
+        (
+            value
+            for name, value in profiles.items()
+            if isinstance(name, str)
+            and re.sub(r"[^a-z0-9]", "", name.lower()) == provider_key
+        ),
+        None,
+    )
+    if not isinstance(profile, dict):
+        raise DomainMonitorError(
+            f"No API endpoints are configured for {domain['registrar']} in DOMAIN_EXPIRY_PROVIDERS_JSON"
+        )
+    profile = dict(profile)
+    profile["auth_header"] = "Authorization"
+    profile["auth_value"] = auth_value
+    if provider == "cloudflare":
+        profile["zone_id_by_domain"] = {domain["domain"]: zone_id}
+
+    for api_name in ("expiry", "dns", "nameservers", "subscriptions"):
+        api_config = profile.get(api_name)
+        if not isinstance(api_config, dict):
+            continue
+        api_config = dict(api_config)
+        api_config.pop("auth_header", None)
+        api_config.pop("auth_value", None)
+        url_template = api_config.get("url_template")
+        if isinstance(url_template, str):
+            if provider == "cloudflare":
+                url_template = url_template.replace("{account_id}", account_id)
+                if "{zone_id}" in url_template:
+                    api_config["zone_id_by_domain"] = {
+                        domain["domain"]: zone_id
+                    }
+            api_config["url_template"] = url_template
+        profile[api_name] = api_config
+    if provider == "cloudflare" and isinstance(profile.get("url_template"), str):
+        profile["url_template"] = profile["url_template"].replace(
+            "{account_id}", account_id
+        )
 
     environment = {
         "DOMAIN_EXPIRY_PROVIDERS_JSON": json.dumps({domain["registrar"]: profile})

@@ -426,6 +426,23 @@ def test_domain_provider_credentials_are_encrypted_and_never_returned(monkeypatc
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", new_fernet_key())
+    monkeypatch.setenv("DOMAIN_EXPIRY_PROVIDERS_JSON", json.dumps({
+        "GoDaddy": {
+            "expiry": {
+                "url_template": "https://api.godaddy.example/v1/domains/{domain}",
+                "date_path": "expires",
+            },
+            "dns": {
+                "url_template": "https://api.godaddy.example/v1/domains/{domain}/records",
+                "fields": {
+                    "type": "type",
+                    "name": "name",
+                    "value": "data",
+                    "ttl": "ttl",
+                },
+            },
+        },
+    }))
     credentials = {"api_key": "customer-key", "api_secret": "customer-secret"}
     encrypted = encrypt_credentials(credentials)
     domain = {
@@ -440,8 +457,10 @@ def test_domain_provider_credentials_are_encrypted_and_never_returned(monkeypatc
     public = live_server._domain_public_record(domain)
 
     assert decrypt_credentials(encrypted) == credentials
-    assert expiry.url_template == "https://api.godaddy.com/v1/domains/{domain}"
-    assert registrar.dns.url_template.endswith("/domains/{domain}/records")
+    assert expiry.url_template == "https://api.godaddy.example/v1/domains/{domain}"
+    assert expiry.auth_value == "sso-key customer-key:customer-secret"
+    assert registrar.dns.url_template == "https://api.godaddy.example/v1/domains/{domain}/records"
+    assert registrar.dns.auth_value == expiry.auth_value
     assert "customer-secret" not in encrypted
     assert "provider_credentials_encrypted" not in public
     assert public["credentials_configured"] is True
@@ -452,6 +471,24 @@ def test_cloudflare_domain_profile_uses_domain_account_and_zone(monkeypatch, tmp
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DOMAIN_CREDENTIALS_ENCRYPTION_KEY", new_fernet_key())
+    monkeypatch.setenv("DOMAIN_EXPIRY_PROVIDERS_JSON", json.dumps({
+        "Cloudflare": {
+            "expiry": {
+                "url_template": "https://api.cloudflare.example/accounts/{account_id}/registrar/{domain}",
+                "date_path": "result.expires_at",
+            },
+            "dns": {
+                "url_template": "https://api.cloudflare.example/zones/{zone_id}/dns_records",
+                "items_path": "result",
+                "fields": {
+                    "type": "type",
+                    "name": "name",
+                    "value": "content",
+                    "ttl": "ttl",
+                },
+            },
+        },
+    }))
     account_id = "a" * 32
     zone_id = "b" * 32
     encrypted = encrypt_credentials({
@@ -468,8 +505,10 @@ def test_cloudflare_domain_profile_uses_domain_account_and_zone(monkeypatch, tmp
 
     expiry, registrar = live_server._domain_provider_configs(domain)
 
-    assert f"/accounts/{account_id}/registrar/registrations/{{domain}}" in expiry.url_template
+    assert expiry.url_template == f"https://api.cloudflare.example/accounts/{account_id}/registrar/{{domain}}"
+    assert expiry.auth_value == "Bearer private-token"
     assert registrar.dns.zone_id_by_domain == {"example.com": zone_id}
+    assert registrar.dns.auth_value == expiry.auth_value
 
 
 def test_credential_encryption_key_is_created_and_reused_in_data_dir(monkeypatch, tmp_path):
